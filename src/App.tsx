@@ -80,7 +80,14 @@ export function App() {
   const engineRef = useRef<TrackDashEngine | null>(null);
 
   const [screen, setScreen] = useState<Screen>("menu");
-  const [session, setSession] = useState<Session | null>(loadSession);
+  // A room saved in localStorage is NEVER resumed automatically: opening the
+  // game always lands on the main menu. The saved room is only offered as an
+  // explicit "Rejoin room" button; `session` stays null until the player
+  // creates, joins, or deliberately rejoins a room in this page load.
+  const [savedSession, setSavedSession] = useState<Session | null>(loadSession);
+  const [session, setSession] = useState<Session | null>(null);
+  const [rejoining, setRejoining] = useState(false);
+  const [menuNotice, setMenuNotice] = useState("");
   const [name, setName] = useState("");
   const [nameError, setNameError] = useState("");
   const [joinCode, setJoinCode] = useState("");
@@ -117,11 +124,14 @@ export function App() {
     queryKey: ["room", session?.code],
     queryFn: () => api.getRoom({ code: session!.code, playerId: session!.playerId, token: session!.token }),
     enabled: !!session,
+    // Keep polling in EVERY room state while the player is in a room —
+    // including "finished". Stopping at "finished" was the rematch bug: the
+    // guest never saw the host reset the room to "waiting" (or start the
+    // next countdown), so the rematch only happened for the host.
     refetchInterval: (query) => {
       const status = query.state.data?.room.status;
       if (status === "racing" || status === "countdown") return 550;
-      if (status === "waiting") return 1100;
-      return false;
+      return 900;
     },
     retry: 1,
   });
@@ -198,6 +208,7 @@ export function App() {
   /* ---------- helpers ---------- */
   const saveSession = useCallback((s: Session | null) => {
     setSession(s);
+    setSavedSession(s);
     try {
       if (s) localStorage.setItem("td-room-session", JSON.stringify(s));
       else localStorage.removeItem("td-room-session");
@@ -222,6 +233,56 @@ export function App() {
     setErrorMsg("");
     setBanner("");
   }, []);
+
+  /* Explicit rejoin of a room saved from an earlier visit. This is the only
+     way a saved room can pull the player into a lobby or race — a fresh
+     page load always stays on the menu. Expired/finished rooms are cleared
+     with a clear message instead of auto-starting anything. */
+  const rejoinSavedRoom = useCallback(async () => {
+    const saved = savedSession;
+    if (!saved || rejoining) return;
+    unlockAudio();
+    setRejoining(true);
+    setMenuNotice("");
+    try {
+      const res = await api.getRoom({ code: saved.code, playerId: saved.playerId, token: saved.token });
+      const roomState = res.room;
+      if (roomState.status === "finished") {
+        saveSession(null);
+        setMenuNotice(`Room ${saved.code} already finished that race, so it was cleared. Create or join a new room to race again.`);
+        return;
+      }
+      if (
+        (roomState.status === "racing" || roomState.status === "countdown") &&
+        roomState.startAt !== null &&
+        roomState.serverNow - roomState.startAt > 180_000
+      ) {
+        saveSession(null);
+        setMenuNotice(`Room ${saved.code} is an old race that already ran, so it was cleared. Create or join a new room to race again.`);
+        return;
+      }
+      queryClient.setQueryData(["room", saved.code], res);
+      raceStartedForRef.current = null;
+      resultSoundForRef.current = null;
+      setSession(saved);
+      if (roomState.status === "waiting") {
+        setBanner(`Welcome back to room ${saved.code}!`);
+      }
+      setScreen("lobby");
+      // countdown/racing: the race-sync effect starts the synced countdown
+      // now that the player explicitly chose to rejoin.
+    } catch {
+      saveSession(null);
+      setMenuNotice(`Room ${saved.code} no longer exists (rooms expire after a while), so it was cleared. Create or join a new room to race.`);
+    } finally {
+      setRejoining(false);
+    }
+  }, [savedSession, rejoining, queryClient, saveSession]);
+
+  const forgetSavedRoom = useCallback(() => {
+    saveSession(null);
+    setMenuNotice("Saved room forgotten. Create or join a room whenever you're ready.");
+  }, [saveSession]);
 
   const runCountdown = useCallback((msUntilGo: number, onGo: () => void) => {
     const steps: { at: number; label: string }[] = [
@@ -345,7 +406,11 @@ export function App() {
   /* ---------- race sync effects ---------- */
   useEffect(() => {
     if (!room || !session || !me) return;
-    if ((room.status === "countdown" || room.status === "racing") && room.startAt) {
+    // Only pull the player into a race from the lobby (or straight from the
+    // previous race's result screen when a rematch starts fast). Never yank
+    // them out of the menu/shop/single-player: a room they are not actively
+    // sitting in must not start by itself.
+    if ((room.status === "countdown" || room.status === "racing") && room.startAt && (screen === "lobby" || screen === "game")) {
       if (raceStartedForRef.current === room.startAt) return;
       raceStartedForRef.current = room.startAt;
       const e = engineRef.current;
@@ -364,15 +429,19 @@ export function App() {
       runCountdown(msUntilGo, () => e.go());
     }
     if (room.status === "waiting" && screen === "game" && raceStartedForRef.current !== null) {
-      // host set up a rematch
+      // Host set up a rematch: BOTH players land back in the same lobby
+      // (the guest learns about it because polling continues after
+      // "finished"), then the host's Start Race countdown syncs both.
       raceStartedForRef.current = null;
       resultSoundForRef.current = null;
+      setRaceMode(false);
+      setCountdown(null);
       engineRef.current?.toMenu();
-      setBanner("Rematch set up! Same room, fresh track.");
+      setBanner("Rematch set up! Same room, fresh track — host taps Start Race when both are ready.");
       setScreen("lobby");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [room?.status, room?.startAt]);
+  }, [room?.status, room?.startAt, room?.seed, screen]);
 
   /* synced power effects: whoever fired it, both clients apply it once */
   useEffect(() => {
@@ -437,10 +506,16 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room?.status, room?.winnerPlayerId]);
 
-  /* stale session cleanup */
+  /* stale session cleanup: expired/removed room -> back to menu, clearly */
   useEffect(() => {
     if (session && roomQuery.isError && screen !== "game") {
       saveSession(null);
+      raceStartedForRef.current = null;
+      resultSoundForRef.current = null;
+      setRaceMode(false);
+      engineRef.current?.toMenu();
+      setMenuNotice("That room no longer exists (rooms expire after a while). Create or join a new room to race.");
+      setScreen("menu");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [roomQuery.isError]);
@@ -791,7 +866,7 @@ export function App() {
                 </button>
               ) : (
                 <p className="flex items-center justify-center gap-2 font-bold text-white/85 mb-3">
-                  <Loader2 className="w-5 h-5 animate-spin" aria-hidden /> Waiting for the host to set up a rematch…
+                  <Loader2 className="w-5 h-5 animate-spin" aria-hidden /> Waiting for the host to set up a rematch — you'll move to the lobby automatically…
                 </p>
               )}
               <button type="button" onClick={() => leaveMut.mutate()} className="btn-ghost w-full">
@@ -857,6 +932,37 @@ export function App() {
                   <span>Skin: {skinById(profile?.selectedSkin ?? "teal").name}</span>
                 </div>
 
+                {menuNotice && (
+                  <p role="status" className="bg-[#ffc531]/15 border border-[#ffc531]/50 text-[#ffe1a1] font-bold text-[13px] rounded-xl px-3 py-2.5 mb-3 text-center">
+                    {menuNotice}
+                  </p>
+                )}
+
+                {savedSession && !session && (
+                  <div className="bg-white/8 border border-white/15 rounded-2xl px-3.5 py-3 mb-3">
+                    <p className="font-extrabold text-sm text-center">
+                      Saved room <span className="tracking-[0.2em] text-[#ffc531]">{savedSession.code}</span> from your last visit
+                    </p>
+                    <p className="text-white/65 font-semibold text-[13px] text-center mt-0.5 mb-2.5">
+                      Nothing starts by itself — rejoin only if you want to.
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void rejoinSavedRoom()}
+                        disabled={rejoining}
+                        className="btn-coral flex-1 disabled:opacity-60"
+                      >
+                        {rejoining ? <Loader2 className="w-5 h-5 animate-spin" /> : <Users className="w-5 h-5" />}
+                        Rejoin room {savedSession.code}
+                      </button>
+                      <button type="button" onClick={forgetSavedRoom} className="btn-ghost shrink-0">
+                        Forget it
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <button type="button" onClick={startSingle} className="btn-primary w-full text-xl py-4 mb-2.5">
                   <Play className="w-6 h-6" /> Single Player
                 </button>
@@ -866,7 +972,7 @@ export function App() {
                     unlockAudio();
                     sfx.click();
                     setErrorMsg("");
-                    if (session && room && room.status === "waiting") setScreen("lobby");
+                    if (session && room) setScreen("lobby");
                     else setScreen("multi");
                   }}
                   className="btn-coral w-full text-xl py-4 mb-2.5"
@@ -1079,11 +1185,19 @@ export function App() {
               )}
             </div>
 
+            {room && room.status !== "waiting" && (
+              <p role="status" className="flex items-center justify-center gap-2 font-extrabold text-[#ffc531] mb-3">
+                <Loader2 className="w-5 h-5 animate-spin" aria-hidden />
+                {room.status === "finished"
+                  ? "Race finished — the host can set up a rematch."
+                  : "Race starting — get ready…"}
+              </p>
+            )}
             {me?.isHost ? (
               <button
                 type="button"
                 onClick={() => startRaceMut.mutate()}
-                disabled={(room?.players.length ?? 0) < 2 || startRaceMut.isPending}
+                disabled={(room?.players.length ?? 0) < 2 || startRaceMut.isPending || room?.status !== "waiting"}
                 className="btn-primary w-full text-xl py-4 disabled:opacity-50"
               >
                 <Flag className="w-6 h-6" />
