@@ -29,12 +29,12 @@
 
 :root {
   color-scheme: light dark;
-  --bg: #0a1628;
-  --surface: #14213d;
+  --bg: #0b0618;
+  --surface: #1b1035;
   --text: #ffffff;
   --dim: #6b7280;
   --border: #e5e7eb;
-  --accent: #0fb5ba;
+  --accent: #7b2ff7;
   --on-accent: #ffffff;
   --radius: 12px;
   --space-surface: var(--surface);
@@ -76,8 +76,8 @@
   transition: transform 0.06s ease, box-shadow 0.06s ease, opacity 0.15s ease;
   cursor: pointer;
 }
-.btn-primary { background: #0fb5ba; box-shadow: 0 6px 0 #066b67; }
-.btn-coral { background: #ff5a3c; box-shadow: 0 6px 0 #b93a22; }
+.btn-primary { background: #7b2ff7; box-shadow: 0 6px 0 #3d1478; }
+.btn-coral { background: #ff4fa3; box-shadow: 0 6px 0 #8a1042; }
 .btn-ghost { background: rgba(255,255,255,0.1); box-shadow: 0 5px 0 rgba(0,0,0,0.35); border: 2px solid rgba(255,255,255,0.14); }
 .btn-primary:active, .btn-coral:active, .btn-ghost:active {
   transform: translateY(4px);
@@ -100,11 +100,6 @@
 }
 body { font-family: ui-rounded, system-ui, -apple-system, "Segoe UI", sans-serif; }
 
-/* Safe-area utilities (the Muse build gets these from a plugin;
-   on Cloudflare they are plain CSS env() values). */
-@utility pt-safe {
-  padding-top: env(safe-area-inset-top);
-}
-@utility pb-safe {
-  padding-bottom: env(safe-area-inset-bottom);
-}
+/* Safe-area helpers for the standalone web build */
+.pt-safe { padding-top: env(safe-area-inset-top, 0px); }
+.pb-safe { padding-bottom: env(safe-area-inset-bottom, 0px); }

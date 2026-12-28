@@ -34,6 +34,8 @@ export interface RoomPlayer {
   lastSeen: number;
 }
 
+export type PowerId = "rope" | "boost" | "shield" | "magnet" | "freeze" | "jump";
+
 export interface Room {
   code: string;
   status: "waiting" | "countdown" | "racing" | "finished";
@@ -41,6 +43,7 @@ export interface Room {
   raceLength: number;
   startAt: number | null;
   winnerPlayerId: number | null;
+  powerEffect: { seq: number; type: PowerId; fromPlayerId: number; expiresAt: number } | null;
   serverNow: number;
   players: RoomPlayer[];
 }
@@ -208,6 +211,9 @@ export const api = {
 
   reportProgress: (args: { code: string; playerId: number; token: string; distance: number; lane: number; coins: number }) =>
     roomCall<{ room: Room }>("reportProgress", args),
+
+  usePower: (args: { code: string; playerId: number; token: string; power: PowerId }) =>
+    roomCall<{ room: Room }>("usePower", args),
 
   rematch: (args: { code: string; playerId: number; token: string }) =>
     roomCall<{ room: Room }>("rematch", args),

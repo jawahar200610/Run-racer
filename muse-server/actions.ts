@@ -30,6 +30,11 @@ const profileShape = z.object({
   racesWon: z.number(),
 });
 
+const powerId = z.enum(["rope", "boost", "shield", "magnet", "freeze", "jump"]);
+const POWER_DURATIONS: Record<string, number> = {
+  rope: 2800, boost: 3200, shield: 9000, magnet: 6000, freeze: 2200, jump: 8000,
+};
+
 const roomShape = z.object({
   code: z.string(),
   status: z.enum(["waiting", "countdown", "racing", "finished"]),
@@ -37,6 +42,14 @@ const roomShape = z.object({
   raceLength: z.number(),
   startAt: z.number().nullable(),
   winnerPlayerId: z.number().nullable(),
+  powerEffect: z
+    .object({
+      seq: z.number(),
+      type: powerId,
+      fromPlayerId: z.number(),
+      expiresAt: z.number(),
+    })
+    .nullable(),
   serverNow: z.number(),
   players: z.array(
     z.object({
@@ -165,6 +178,15 @@ async function roomState(ctx: Ctx, roomId: number): Promise<RoomState> {
     .from(schema.roomPlayers)
     .where(eq(schema.roomPlayers.roomId, roomId))
     .orderBy(asc(schema.roomPlayers.id));
+  let powerEffect: RoomState["powerEffect"] = null;
+  if (room.powerEffect) {
+    try {
+      const parsed = JSON.parse(room.powerEffect) as RoomState["powerEffect"];
+      if (parsed && typeof parsed.seq === "number") powerEffect = parsed;
+    } catch {
+      powerEffect = null;
+    }
+  }
   return {
     code: room.code,
     status: room.status,
@@ -172,6 +194,7 @@ async function roomState(ctx: Ctx, roomId: number): Promise<RoomState> {
     raceLength: room.raceLength,
     startAt: room.startAt,
     winnerPlayerId: room.winnerPlayerId,
+    powerEffect,
     serverNow: Date.now(),
     players: players.map((p) => ({
       id: p.id,
@@ -445,7 +468,7 @@ export const Actions = {
       }
       await db
         .update(schema.rooms)
-        .set({ status: "countdown", startAt: now + 3600, winnerPlayerId: null, updatedAt: now })
+        .set({ status: "countdown", startAt: now + 3600, winnerPlayerId: null, powerEffect: null, updatedAt: now })
         .where(eq(schema.rooms.id, room.id));
       for (const p of players) {
         if (!p.profileId) continue;
@@ -518,6 +541,45 @@ export const Actions = {
     },
   }),
 
+  usePower: defineAction({
+    description:
+      "Fires a picked-up power during a race (rope pull, boost, shield, magnet, freeze, jump boots) and syncs the effect to both racers.",
+    request: z.object({ code: roomCode, playerId: z.number().int(), token, power: powerId }),
+    response: z.object({ room: roomShape }),
+    async handler(ctx, args) {
+      const { room, player } = await verifiedPlayer(ctx, args.code, args.playerId, args.token);
+      if (room.status !== "racing" && room.status !== "countdown") {
+        throw new Error("Powers only work during the race.");
+      }
+      const db = ctx.db<typeof schema>();
+      const players = await db
+        .select()
+        .from(schema.roomPlayers)
+        .where(eq(schema.roomPlayers.roomId, room.id));
+      const rival = players.find((p) => p.id !== player.id);
+      if ((args.power === "rope" || args.power === "freeze") && !rival) {
+        throw new Error("That power needs a rival in the room.");
+      }
+      if (args.power === "rope" && rival && player.distance >= rival.distance - 2) {
+        throw new Error("Rope Pull only works when you're behind your rival!");
+      }
+      const now = Date.now();
+      const seq = room.powerSeq + 1;
+      const effect = {
+        seq,
+        type: args.power,
+        fromPlayerId: player.id,
+        expiresAt: now + (POWER_DURATIONS[args.power] ?? 3000),
+      };
+      await db
+        .update(schema.rooms)
+        .set({ powerEffect: JSON.stringify(effect), powerSeq: seq, updatedAt: now })
+        .where(eq(schema.rooms.id, room.id));
+      ctx.invalidateQueries();
+      return { room: await roomState(ctx, room.id) };
+    },
+  }),
+
   rematch: defineAction({
     description: "Host resets a finished room back to the lobby with a fresh obstacle track for a rematch.",
     request: z.object({ code: roomCode, playerId: z.number().int(), token }),
@@ -539,6 +601,7 @@ export const Actions = {
           seed: Math.floor(Math.random() * 2_000_000_000),
           startAt: null,
           winnerPlayerId: null,
+          powerEffect: null,
           updatedAt: now,
         })
         .where(eq(schema.rooms.id, room.id));

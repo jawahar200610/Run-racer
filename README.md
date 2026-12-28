@@ -2,13 +2,29 @@
 
 A 3D endless runner (Subway Surfers style) with two modes:
 
-- **Single Player** — endless run: switch tracks, jump barriers, slide under
-  signs, dodge trains, collect coins, beat your best distance.
+- **Single Player** — endless run under black storm clouds with purple
+  lightning: switch tracks, jump bobbing barriers, slide under spinning
+  signs and dropping laser gates, dodge trains, swinging hammers and
+  lane-crossing carts, collect coins, beat your best distance.
 - **Multiplayer Race** — Create Room generates a random 6-character code.
   A second player joins with that code, the host starts a synced countdown,
   and both race the same obstacle track to the finish arch at 900 m.
   First to finish wins +50 coins. Hitting an obstacle makes you stumble
   (you lose speed instead of dying), so races stay close.
+
+**Powers** — glowing orbs on the track (one held at a time, 4s recharge
+after use). Fire with the POWER button or the **E** key:
+
+- **Rope Pull** — trailing player only: a rope shoots to the leader,
+  drags them back (slowed) while you surge forward.
+- **Speed Boost** — +45% speed for ~3s.
+- **Shield** — ignore the next obstacle hit.
+- **Coin Magnet** — pull in nearby coins from every lane for 6s.
+- **Freeze** — ice your rival, slowing them hard for ~2s.
+- **Jump Boots** — leap much higher for 8s.
+
+In multiplayer the effect is synced through the room state, so both
+racers see the rope, freeze, shield bubble and speed trails.
 
 Players have a profile (name, coins, best distance, race record) and a shop
 with 6 skins bought with in-game coins.

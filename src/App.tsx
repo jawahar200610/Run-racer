@@ -23,13 +23,28 @@ import {
   Users,
   LogOut,
   Zap,
+  Lasso,
+  Rocket,
+  Shield,
+  Magnet,
+  Snowflake,
+  ChevronsUp,
 } from "lucide-react";
 import { api, type Profile, type Room } from "./api";
-import { TrackDashEngine, sfx, unlockAudio, type MoveDir } from "./game";
+import { TrackDashEngine, sfx, unlockAudio, POWER_DEFS, type MoveDir, type PowerId } from "./game";
 import { SKINS, skinById } from "./skins";
 import { SOURCE_FILES } from "./sourceBundle";
 import { downloadBlob, makeZip } from "./zip";
 
+
+const POWER_ICONS: Record<PowerId, typeof Zap> = {
+  rope: Lasso,
+  boost: Rocket,
+  shield: Shield,
+  magnet: Magnet,
+  freeze: Snowflake,
+  jump: ChevronsUp,
+};
 type Screen = "menu" | "shop" | "multi" | "lobby" | "game" | "source";
 
 interface Session {
@@ -79,7 +94,8 @@ export function App() {
   const [copied, setCopied] = useState(false);
   const [countdown, setCountdown] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
-  const [hud, setHud] = useState({ dist: 0, coins: 0 });
+  const [hud, setHud] = useState<{ dist: number; coins: number; held: PowerId | null; cooldown: number; active: string[] }>({ dist: 0, coins: 0, held: null, cooldown: 0, active: [] });
+  const [powerMsg, setPowerMsg] = useState("");
   const [stumbleFlash, setStumbleFlash] = useState(false);
   const [singleResult, setSingleResult] = useState<{ dist: number; coins: number; newBest: boolean } | null>(null);
   const [raceMode, setRaceMode] = useState(false);
@@ -91,6 +107,8 @@ export function App() {
   const resultSoundForRef = useRef<string | null>(null);
   const singleRecordedRef = useRef(false);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const powerMsgTimerRef = useRef<number | null>(null);
+  const appliedPowerSeqRef = useRef(0);
 
   const profileQuery = useQuery({
     queryKey: ["profile", guestId],
@@ -140,6 +158,10 @@ export function App() {
             .catch(() => setSingleResult({ dist, coins, newBest: false }));
         }, 950);
       },
+      onPowerPickup: (power) => {
+        showPowerMsg(`Picked up ${POWER_DEFS[power].label}! Tap POWER or press E — ${POWER_DEFS[power].description}`);
+      },
+      onShieldBreak: () => showPowerMsg("Shield saved you!"),
       onStumble: () => {
         setStumbleFlash(true);
         window.setTimeout(() => setStumbleFlash(false), 700);
@@ -173,7 +195,10 @@ export function App() {
     if (screen !== "game") return;
     const id = window.setInterval(() => {
       const e = engineRef.current;
-      if (e) setHud({ dist: Math.floor(e.distance), coins: e.coins });
+      if (e) {
+        const ph = e.getPowerHud();
+        setHud({ dist: Math.floor(e.distance), coins: e.coins, held: ph.held, cooldown: ph.cooldown, active: ph.active });
+      }
     }, 110);
     return () => window.clearInterval(id);
   }, [screen]);
@@ -187,6 +212,12 @@ export function App() {
     } catch {
       /* storage optional */
     }
+  }, []);
+
+  const showPowerMsg = useCallback((msg: string) => {
+    setPowerMsg(msg);
+    if (powerMsgTimerRef.current) window.clearTimeout(powerMsgTimerRef.current);
+    powerMsgTimerRef.current = window.setTimeout(() => setPowerMsg(""), 2600);
   }, []);
 
   const goMenu = useCallback(() => {
@@ -237,7 +268,7 @@ export function App() {
     setRaceMode(false);
     setSingleResult(null);
     singleRecordedRef.current = false;
-    setHud({ dist: 0, coins: 0 });
+    setHud({ dist: 0, coins: 0, held: null, cooldown: 0, active: [] });
     e.setRivalVisible(false);
     e.prepare("endless", Math.floor(Math.random() * 2_000_000_000), 0, 0);
     setScreen("game");
@@ -328,8 +359,9 @@ export function App() {
       const e = engineRef.current;
       if (!e) return;
       setRaceMode(true);
+      appliedPowerSeqRef.current = room.powerEffect?.seq ?? 0;
       setSingleResult(null);
-      setHud({ dist: 0, coins: 0 });
+      setHud({ dist: 0, coins: 0, held: null, cooldown: 0, active: [] });
       setBanner("");
       e.setRivalSkin(skinById(rival?.skin ?? "sunset"));
       e.prepare("race", room.seed, room.raceLength, me.isHost ? -1 : 1);
@@ -349,6 +381,37 @@ export function App() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room?.status, room?.startAt]);
+
+  /* synced power effects: whoever fired it, both clients apply it once */
+  useEffect(() => {
+    const effect = room?.powerEffect;
+    if (!effect || !session) return;
+    if (effect.seq <= appliedPowerSeqRef.current) return;
+    appliedPowerSeqRef.current = effect.seq;
+    const e = engineRef.current;
+    if (!e) return;
+    const def = POWER_DEFS[effect.type];
+    if (effect.fromPlayerId === session.playerId) {
+      e.applySelfPower(effect.type);
+      showPowerMsg(
+        effect.type === "rope"
+          ? "Rope away! Dragging your rival back!"
+          : effect.type === "freeze"
+            ? "Freeze! Your rival is iced!"
+            : `${def.label} active!`,
+      );
+    } else {
+      e.applyRivalPower(effect.type);
+      showPowerMsg(
+        effect.type === "rope"
+          ? "Your rival roped you! You're being dragged back!"
+          : effect.type === "freeze"
+            ? "Your rival froze you!"
+            : `Your rival used ${def.label}!`,
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room?.powerEffect?.seq]);
 
   /* rival position feed */
   useEffect(() => {
@@ -396,6 +459,30 @@ export function App() {
     engineRef.current?.move(dir);
   }, []);
 
+  const activatePower = useCallback(() => {
+    unlockAudio();
+    const e = engineRef.current;
+    if (!e) return;
+    const blocked = e.powerBlockReason();
+    if (blocked) {
+      showPowerMsg(blocked);
+      return;
+    }
+    const power = e.heldPower;
+    if (!power) return;
+    if (raceMode && session) {
+      // Server validates (e.g. rope only from behind) and syncs to both
+      // racers; the effect applies locally when the room state returns.
+      void api
+        .usePower({ code: session.code, playerId: session.playerId, token: session.token, power })
+        .then((res) => queryClient.setQueryData(["room", session.code], res))
+        .catch((err) => showPowerMsg(err instanceof Error ? err.message : "Power failed — try again."));
+    } else {
+      e.applySelfPower(power);
+      showPowerMsg(`${POWER_DEFS[power].label} active!`);
+    }
+  }, [raceMode, session, queryClient, showPowerMsg]);
+
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       const map: Record<string, MoveDir> = {
@@ -409,6 +496,11 @@ export function App() {
         s: "slide",
         " ": "jump",
       };
+      if ((ev.key === "e" || ev.key === "E" || ev.key === "f" || ev.key === "F") && screen === "game") {
+        ev.preventDefault();
+        activatePower();
+        return;
+      }
       const dir = map[ev.key] ?? map[ev.key.toLowerCase()];
       if (dir && screen === "game") {
         ev.preventDefault();
@@ -417,7 +509,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [move, screen]);
+  }, [move, screen, activatePower]);
 
   const onTouchStart = (ev: React.TouchEvent) => {
     const t = ev.touches[0];
@@ -494,7 +586,7 @@ export function App() {
   const raceLen = room?.raceLength ?? 900;
 
   return (
-    <div className="flex flex-col overflow-hidden bg-[#0a1628] text-white select-none" style={{ height: "100dvh" }}>
+    <div className="flex flex-col overflow-hidden bg-[#0b0618] text-white select-none" style={{ height: "100dvh" }}>
       <div className="relative flex-1 overflow-hidden">
         <div
           ref={stageRef}
@@ -511,8 +603,8 @@ export function App() {
           <>
             <div className="absolute top-0 left-0 right-0 pt-safe px-3 pointer-events-none">
               <div className="flex items-start justify-between gap-2 pt-2">
-                <div className="bg-[#0a1628]/80 backdrop-blur rounded-2xl px-3.5 py-2 shadow-[0_4px_0_rgba(0,0,0,0.35)]">
-                  <div className="text-[11px] font-bold tracking-widest text-teal-300">{raceMode ? "RACE" : "DISTANCE"}</div>
+                <div className="bg-[#0b0618]/80 backdrop-blur rounded-2xl px-3.5 py-2 shadow-[0_4px_0_rgba(0,0,0,0.35)]">
+                  <div className="text-[11px] font-bold tracking-widest text-violet-300">{raceMode ? "RACE" : "DISTANCE"}</div>
                   <div className="text-2xl font-black leading-none tabular-nums">
                     {hud.dist}
                     <span className="text-sm font-bold text-white/70"> m</span>
@@ -520,7 +612,7 @@ export function App() {
                   </div>
                 </div>
                 <div className="flex flex-col items-end gap-2 pointer-events-auto">
-                  <div className="bg-[#0a1628]/80 backdrop-blur rounded-2xl px-3.5 py-2 flex items-center gap-1.5 shadow-[0_4px_0_rgba(0,0,0,0.35)]">
+                  <div className="bg-[#0b0618]/80 backdrop-blur rounded-2xl px-3.5 py-2 flex items-center gap-1.5 shadow-[0_4px_0_rgba(0,0,0,0.35)]">
                     <Coins className="w-5 h-5 text-[#ffc531]" aria-hidden />
                     <span className="text-xl font-black tabular-nums">{hud.coins}</span>
                   </div>
@@ -529,7 +621,7 @@ export function App() {
                       type="button"
                       aria-label={paused ? "Resume game" : "Pause game"}
                       onClick={togglePause}
-                      className="bg-[#0a1628]/80 backdrop-blur rounded-full w-11 h-11 grid place-items-center shadow-[0_4px_0_rgba(0,0,0,0.35)] active:translate-y-0.5"
+                      className="bg-[#0b0618]/80 backdrop-blur rounded-full w-11 h-11 grid place-items-center shadow-[0_4px_0_rgba(0,0,0,0.35)] active:translate-y-0.5"
                     >
                       {paused ? <Play className="w-5 h-5" /> : <Pause className="w-5 h-5" />}
                     </button>
@@ -538,7 +630,7 @@ export function App() {
               </div>
 
               {raceMode && me && rival && (
-                <div className="mt-2 bg-[#0a1628]/80 backdrop-blur rounded-2xl px-3.5 py-2.5 shadow-[0_4px_0_rgba(0,0,0,0.35)]">
+                <div className="mt-2 bg-[#0b0618]/80 backdrop-blur rounded-2xl px-3.5 py-2.5 shadow-[0_4px_0_rgba(0,0,0,0.35)]">
                   <RaceBar name={`${me.name} (you)`} dist={hud.dist} total={raceLen} color={skinById(me.skin).hoodie} />
                   <RaceBar name={rival.name} dist={Math.floor(rival.distance)} total={raceLen} color={skinById(rival.skin).hoodie} />
                   <div className="text-center text-[13px] font-extrabold mt-1">
@@ -566,6 +658,24 @@ export function App() {
               </div>
             )}
 
+            {powerMsg && (
+              <div className="absolute inset-x-0 top-[30%] px-6 text-center pointer-events-none">
+                <span className="inline-block bg-[#7b2ff7] text-white font-black text-base sm:text-lg px-4 py-2 rounded-2xl shadow-[0_5px_0_rgba(0,0,0,0.45)] border-2 border-[#c99aff]">
+                  {powerMsg}
+                </span>
+              </div>
+            )}
+
+            {hud.active.length > 0 && (
+              <div className="absolute inset-x-0 top-[22%] flex flex-wrap justify-center gap-1.5 px-4 pointer-events-none">
+                {hud.active.map((label) => (
+                  <span key={label} className="bg-[#1b1035]/85 border border-[#7b2ff7] text-[#e6ccff] text-[12px] font-black px-2.5 py-1 rounded-full">
+                    {label}
+                  </span>
+                ))}
+              </div>
+            )}
+
             {countdown && (
               <div className="absolute inset-0 grid place-items-center pointer-events-none">
                 <span
@@ -578,8 +688,8 @@ export function App() {
             )}
 
             {paused && !singleResult && (
-              <div className="absolute inset-0 bg-[#0a1628]/60 backdrop-blur-[2px] grid place-items-center px-6">
-                <div className="bg-[#14213d] rounded-3xl p-6 w-full max-w-xs text-center shadow-[0_8px_0_rgba(0,0,0,0.4)]">
+              <div className="absolute inset-0 bg-[#0b0618]/60 backdrop-blur-[2px] grid place-items-center px-6">
+                <div className="bg-[#1b1035] rounded-3xl p-6 w-full max-w-xs text-center shadow-[0_8px_0_rgba(0,0,0,0.4)]">
                   <h2 className="text-3xl font-black italic mb-4">Paused</h2>
                   <button type="button" onClick={togglePause} className="btn-primary w-full mb-2.5">
                     <Play className="w-5 h-5" /> Resume
@@ -603,8 +713,43 @@ export function App() {
                       <ArrowRight className="w-7 h-7" />
                     </ControlButton>
                   </div>
-                  <div className="text-center text-[11px] font-bold text-white/85 bg-[#0a1628]/55 rounded-full px-3 py-1 hidden sm:block">
-                    Swipe or use arrow keys
+                  <div className="flex flex-col items-center gap-1.5 pointer-events-auto">
+                    {(() => {
+                      const held = hud.held;
+                      const Icon = held ? POWER_ICONS[held] : Zap;
+                      const ready = !!held && hud.cooldown <= 0;
+                      return (
+                        <button
+                          type="button"
+                          aria-label={held ? `Use power: ${POWER_DEFS[held].label}` : "Power slot empty — grab a glowing power orb"}
+                          onPointerDown={(ev) => {
+                            ev.preventDefault();
+                            ev.stopPropagation();
+                            activatePower();
+                          }}
+                          className={`w-[74px] h-[74px] rounded-full grid place-items-center text-white border-4 shadow-[0_6px_0_rgba(0,0,0,0.45)] active:translate-y-1 active:shadow-none backdrop-blur ${
+                            ready
+                              ? "animate-pulse"
+                              : "bg-[#1b1035]/70 border-white/20 opacity-80"
+                          }`}
+                          style={ready && held ? { background: POWER_DEFS[held].color, borderColor: "#ffffff" } : undefined}
+                        >
+                          <span className="flex flex-col items-center leading-none">
+                            <Icon className="w-7 h-7" aria-hidden />
+                            <span className="text-[10px] font-black tracking-wide mt-0.5">
+                              {held ? POWER_DEFS[held].short : "POWER"}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })()}
+                    <span className="text-[11px] font-bold text-white/85 bg-[#0b0618]/55 rounded-full px-2.5 py-0.5">
+                      {hud.held
+                        ? hud.cooldown > 0
+                          ? `Recharging ${Math.ceil(hud.cooldown)}s`
+                          : "Tap or press E"
+                        : "Grab a power orb!"}
+                    </span>
                   </div>
                   <div className="flex gap-2.5 pointer-events-auto">
                     <ControlButton label="Slide under" onPress={() => move("slide")}>
@@ -627,7 +772,7 @@ export function App() {
               <div className="text-5xl mb-1" aria-hidden>💥</div>
               <h2 className="text-3xl font-black italic">Crash!</h2>
               {singleResult.newBest && (
-                <div className="inline-block mt-2 bg-[#ffc531] text-[#14213d] font-black text-sm px-3 py-1 rounded-full rotate-[-2deg]">
+                <div className="inline-block mt-2 bg-[#ffc531] text-[#1b1035] font-black text-sm px-3 py-1 rounded-full rotate-[-2deg]">
                   NEW BEST!
                 </div>
               )}
@@ -708,11 +853,11 @@ export function App() {
                   TRACK <span className="text-[#ffc531]">DASH</span>
                 </h1>
                 <p className="font-extrabold text-white drop-shadow-[0_2px_0_rgba(10,22,40,0.6)]">
-                  Dodge the trains. Grab the coins. Beat your friend.
+                  Storm track: dodge hammers & carts, grab powers, rope your rival!
                 </p>
               </div>
 
-              <div className="bg-[#0a1628]/85 backdrop-blur rounded-3xl p-4 shadow-[0_8px_0_rgba(0,0,0,0.4)]">
+              <div className="bg-[#0b0618]/85 backdrop-blur rounded-3xl p-4 shadow-[0_8px_0_rgba(0,0,0,0.4)]">
                 <div className="flex items-center gap-2.5 mb-3">
                   <div
                     className="w-11 h-11 rounded-2xl grid place-items-center shrink-0 shadow-inner"
@@ -737,9 +882,9 @@ export function App() {
                       saveNameMut.mutate(name.trim());
                     }}
                     placeholder="Your runner name"
-                    className="flex-1 min-w-0 bg-white/10 border-2 border-white/15 focus:border-teal-300 outline-none rounded-xl px-3 py-2.5 font-extrabold text-white placeholder:text-white/45"
+                    className="flex-1 min-w-0 bg-white/10 border-2 border-white/15 focus:border-violet-300 outline-none rounded-xl px-3 py-2.5 font-extrabold text-white placeholder:text-white/45"
                   />
-                  <div className="flex items-center gap-1 bg-[#ffc531] text-[#14213d] font-black rounded-xl px-2.5 py-2.5 shrink-0">
+                  <div className="flex items-center gap-1 bg-[#ffc531] text-[#1b1035] font-black rounded-xl px-2.5 py-2.5 shrink-0">
                     <Coins className="w-5 h-5" aria-hidden />
                     <span className="tabular-nums">{profile?.coins ?? "…"}</span>
                   </div>
@@ -798,7 +943,7 @@ export function App() {
                 </div>
 
                 <p className="text-center text-[13px] font-semibold text-white/65 mt-3">
-                  Swipe / arrow keys: switch track, jump barriers, slide under signs.
+                  Swipe / arrows: switch, jump, slide. Grab glowing power orbs, fire with the POWER button or E key!
                 </p>
               </div>
             </div>
@@ -810,7 +955,7 @@ export function App() {
           <Overlay wide>
             <div className="flex items-center justify-between mb-1">
               <h2 className="text-3xl font-black italic">Skins</h2>
-              <div className="flex items-center gap-1 bg-[#ffc531] text-[#14213d] font-black rounded-xl px-2.5 py-1.5">
+              <div className="flex items-center gap-1 bg-[#ffc531] text-[#1b1035] font-black rounded-xl px-2.5 py-1.5">
                 <Coins className="w-5 h-5" aria-hidden /> {profile?.coins ?? 0}
               </div>
             </div>
@@ -841,7 +986,7 @@ export function App() {
                           <Check className="w-4 h-4" /> Equipped
                         </span>
                       ) : owned ? (
-                        <span className="text-teal-300">Tap to equip</span>
+                        <span className="text-violet-300">Tap to equip</span>
                       ) : (
                         <span className="text-[#ffc531] inline-flex items-center gap-1">
                           <Coins className="w-4 h-4" /> {skin.price}
@@ -863,7 +1008,7 @@ export function App() {
         {screen === "source" && (
           <Overlay wide>
             <div className="flex items-center gap-2.5 mb-1">
-              <Code className="w-8 h-8 text-teal-300" aria-hidden />
+              <Code className="w-8 h-8 text-violet-300" aria-hidden />
               <h2 className="text-3xl font-black italic">Source Code</h2>
             </div>
             <p className="text-white/70 font-semibold text-sm mb-4">
@@ -890,7 +1035,7 @@ export function App() {
             {selectedSource ? (
               <div>
                 <div className="flex items-center justify-between gap-2 mb-2">
-                  <span className="font-mono font-bold text-teal-300 text-sm break-all">{selectedSource.path}</span>
+                  <span className="font-mono font-bold text-violet-300 text-sm break-all">{selectedSource.path}</span>
                   <div className="flex gap-2 shrink-0">
                     <button
                       type="button"
@@ -911,7 +1056,7 @@ export function App() {
                   </div>
                 </div>
                 {sourceCopied && <p className="text-[#3ddc97] font-bold text-sm mb-2">Copied to clipboard.</p>}
-                <pre className="bg-[#0a1628] border border-white/10 rounded-2xl p-3.5 text-[12px] leading-relaxed font-mono text-white/90 overflow-auto max-h-[46vh] whitespace-pre select-text">
+                <pre className="bg-[#0b0618] border border-white/10 rounded-2xl p-3.5 text-[12px] leading-relaxed font-mono text-white/90 overflow-auto max-h-[46vh] whitespace-pre select-text">
                   {selectedSource.content}
                 </pre>
                 <button type="button" onClick={() => setSourcePath(null)} className="btn-ghost w-full mt-3">
@@ -932,7 +1077,7 @@ export function App() {
                     className="w-full text-left bg-white/5 hover:bg-white/10 border border-white/10 rounded-2xl px-3.5 py-2.5 active:translate-y-0.5"
                   >
                     <span className="flex items-baseline justify-between gap-2">
-                      <span className="font-mono font-bold text-sm text-teal-200 break-all">{f.path}</span>
+                      <span className="font-mono font-bold text-sm text-violet-200 break-all">{f.path}</span>
                       <span className="text-[12px] font-bold text-white/50 shrink-0 tabular-nums">
                         {f.content.split("\n").length} lines
                       </span>
@@ -953,8 +1098,9 @@ export function App() {
           <Overlay>
             <h2 className="text-3xl font-black italic text-center">Multiplayer Race</h2>
             <p className="text-white/75 font-semibold text-center text-sm mt-1 mb-5">
-              Two racers, same track, same obstacles. First to the finish arch at {raceLen} m wins
-              {" "}+50 coins. Hitting an obstacle makes you stumble!
+              Two racers, same stormy track. First to the finish arch at {raceLen} m wins
+              {" "}+50 coins. Grab power orbs — Rope Pull drags the leader back, plus Boost,
+              Shield, Magnet, Freeze and Jump Boots. Fire with POWER / E!
             </p>
 
             <button
@@ -984,13 +1130,13 @@ export function App() {
             </label>
             <input
               id="join-code"
-              maxLength={6} required
+              maxLength={8} required
               value={joinCode}
               onChange={(e) => setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6))}
               placeholder="e.g. K7QX2M"
               autoCapitalize="characters"
               autoCorrect="off"
-              className="w-full bg-white/10 border-2 border-white/20 focus:border-teal-300 outline-none rounded-2xl px-4 py-3.5 text-center text-3xl font-black tracking-[0.3em] uppercase placeholder:text-white/30 placeholder:text-xl placeholder:tracking-normal"
+              className="w-full bg-white/10 border-2 border-white/20 focus:border-violet-300 outline-none rounded-2xl px-4 py-3.5 text-center text-3xl font-black tracking-[0.3em] uppercase placeholder:text-white/30 placeholder:text-xl placeholder:tracking-normal"
             />
             <button
               type="button"
@@ -1028,7 +1174,7 @@ export function App() {
                 {banner}
               </p>
             )}
-            <h2 className="text-center font-black tracking-widest text-teal-300 text-sm">ROOM CODE</h2>
+            <h2 className="text-center font-black tracking-widest text-violet-300 text-sm">ROOM CODE</h2>
             <div className="flex items-center justify-center gap-2.5 mt-1 mb-1">
               <span className="text-6xl font-black tracking-[0.14em] tabular-nums drop-shadow-[0_4px_0_rgba(0,0,0,0.4)]">
                 {session.code}
@@ -1057,12 +1203,12 @@ export function App() {
                   <div className="flex-1 min-w-0">
                     <div className="font-extrabold truncate">
                       {p.name}
-                      {p.id === session.playerId && <span className="text-teal-300"> (you)</span>}
+                      {p.id === session.playerId && <span className="text-violet-300"> (you)</span>}
                     </div>
                     <div className="text-[13px] font-semibold text-white/60">{skinById(p.skin).name}</div>
                   </div>
                   {p.isHost && (
-                    <span className="inline-flex items-center gap-1 bg-[#ffc531] text-[#14213d] text-xs font-black px-2 py-1 rounded-full">
+                    <span className="inline-flex items-center gap-1 bg-[#ffc531] text-[#1b1035] text-xs font-black px-2 py-1 rounded-full">
                       <Crown className="w-3.5 h-3.5" aria-hidden /> HOST
                     </span>
                   )}
@@ -1133,9 +1279,9 @@ function Stat({ label, value }: { label: string; value: string }) {
 
 function Overlay({ children, wide }: { children: React.ReactNode; wide?: boolean }) {
   return (
-    <div className="absolute inset-0 bg-[#0a1628]/45 backdrop-blur-[2px] flex items-end sm:items-center justify-center px-4 pb-safe overflow-y-auto">
+    <div className="absolute inset-0 bg-[#0b0618]/45 backdrop-blur-[2px] flex items-end sm:items-center justify-center px-4 pb-safe overflow-y-auto">
       <div
-        className={`bg-[#14213d]/95 rounded-3xl p-5 sm:p-6 w-full ${wide ? "max-w-lg" : "max-w-md"} shadow-[0_8px_0_rgba(0,0,0,0.45)] my-4`}
+        className={`bg-[#1b1035]/95 rounded-3xl p-5 sm:p-6 w-full ${wide ? "max-w-lg" : "max-w-md"} shadow-[0_8px_0_rgba(0,0,0,0.45)] my-4`}
       >
         {children}
       </div>
@@ -1164,7 +1310,7 @@ function ControlButton({
         onPress();
       }}
       className={`w-16 h-16 rounded-full grid place-items-center text-white shadow-[0_5px_0_rgba(0,0,0,0.4)] active:translate-y-1 active:shadow-none backdrop-blur ${
-        accent ? "bg-[#0fb5ba]/85" : "bg-[#0a1628]/65"
+        accent ? "bg-[#0fb5ba]/85" : "bg-[#0b0618]/65"
       }`}
     >
       {children}

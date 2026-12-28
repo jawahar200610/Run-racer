@@ -3,12 +3,34 @@ import { skinById, type Skin } from "./skins";
 
 export type MoveDir = "left" | "right" | "jump" | "slide";
 export type RunMode = "endless" | "race";
+export type PowerId = "rope" | "boost" | "shield" | "magnet" | "freeze" | "jump";
+
+export interface PowerDef {
+  id: PowerId;
+  label: string;
+  short: string;
+  color: string;
+  duration: number;
+  description: string;
+}
+
+export const POWER_DEFS: Record<PowerId, PowerDef> = {
+  rope: { id: "rope", label: "Rope Pull", short: "ROPE", color: "#ff4fa3", duration: 2.8, description: "Trailing only: rope the leader, drag them back and surge forward." },
+  boost: { id: "boost", label: "Speed Boost", short: "BOOST", color: "#ffc531", duration: 3.2, description: "Run 45% faster for a few seconds." },
+  shield: { id: "shield", label: "Shield", short: "SHIELD", color: "#3fe0d4", duration: 9, description: "Ignore the next obstacle hit." },
+  magnet: { id: "magnet", label: "Coin Magnet", short: "MAGNET", color: "#ff5a3c", duration: 6, description: "Pull in nearby coins from every lane." },
+  freeze: { id: "freeze", label: "Freeze", short: "FREEZE", color: "#7dd7ff", duration: 2.2, description: "Freeze your rival in ice and slow them hard." },
+  jump: { id: "jump", label: "Jump Boots", short: "JUMP+", color: "#3ddc97", duration: 8, description: "Leap much higher, clearing trains' edges and hammers." },
+};
+export const POWER_IDS = Object.keys(POWER_DEFS) as PowerId[];
 
 export interface EngineEvents {
   onCoin: (total: number) => void;
   onCrash: () => void;
   onStumble: () => void;
   onFinish: () => void;
+  onPowerPickup: (power: PowerId) => void;
+  onShieldBreak: () => void;
 }
 
 const LANE_X = [-2.3, 0, 2.3];
@@ -65,6 +87,12 @@ export const sfx = {
   win: () => { [523, 659, 784, 1047].forEach((f, i) => tone(f, 0.28, "triangle", 0.12, undefined, i * 0.13)); },
   lose: () => { [392, 330, 262].forEach((f, i) => tone(f, 0.3, "triangle", 0.1, undefined, i * 0.16)); },
   click: () => tone(700, 0.06, "triangle", 0.06),
+  powerPickup: () => { tone(880, 0.12, "triangle", 0.12); tone(1175, 0.16, "triangle", 0.12, undefined, 0.08); tone(1568, 0.22, "sine", 0.1, undefined, 0.16); },
+  powerUse: () => tone(520, 0.28, "sawtooth", 0.07, 1240),
+  rope: () => { tone(300, 0.3, "square", 0.06, 900); tone(180, 0.35, "triangle", 0.12, 90, 0.22); },
+  freeze: () => { tone(1568, 0.3, "sine", 0.1, 2093); tone(1047, 0.4, "triangle", 0.08, 523, 0.1); },
+  shieldBreak: () => { tone(1245, 0.18, "square", 0.08, 622); tone(830, 0.25, "triangle", 0.1, 415, 0.06); },
+  thunder: () => { tone(58, 0.9, "sawtooth", 0.05, 34); tone(44, 1.1, "triangle", 0.07, 28, 0.12); },
 };
 
 /* ---------------- runner model ---------------- */
@@ -198,7 +226,7 @@ function animateRunner(rig: RunnerRig, phase: number, opts: { airborne: boolean;
 }
 
 /* ---------------- obstacles ---------------- */
-type ObstacleType = "barrier" | "sign" | "train";
+type ObstacleType = "barrier" | "sign" | "train" | "hammer" | "gate" | "cart";
 interface Obstacle {
   dist: number;
   lane: number;
@@ -207,6 +235,14 @@ interface Obstacle {
   colorIdx: number;
   mesh: THREE.Group | null;
   resolved: boolean;
+  parts: Record<string, THREE.Object3D>;
+}
+interface PowerItem {
+  dist: number;
+  lane: number;
+  type: PowerId;
+  taken: boolean;
+  mesh: THREE.Group | null;
 }
 interface CoinItem {
   dist: number;
@@ -315,12 +351,30 @@ export class TrackDashEngine {
   private invulnT = 0;
   private shakeT = 0;
   private crashT = 0;
-  private seed = 1;
   private rng: () => number = mulberry32(1);
+  private powerRng: () => number = mulberry32(7);
   private nextRowAt = 70;
+  private nextPowerAt = 110;
   private obstacles: Obstacle[] = [];
   private coinItems: CoinItem[] = [];
+  private powerItems: PowerItem[] = [];
   private worldGroup = new THREE.Group();
+  private elapsed = 0;
+
+  /* powers */
+  heldPower: PowerId | null = null;
+  powerCooldownT = 0;
+  private boostT = 0;
+  private shieldT = 0;
+  private magnetT = 0;
+  private jumpBootsT = 0;
+  private freezeT = 0;
+  private ropeSlowT = 0;
+  private ropePullT = 0;
+  private rivalEffectT = 0;
+  private rivalEffectType: PowerId | null = null;
+  private ropeVisualT = 0;
+  private trailT = 0;
 
   private player: RunnerRig;
   private rival: RunnerRig;
@@ -336,6 +390,18 @@ export class TrackDashEngine {
   private lamps: { group: THREE.Group; offset: number; side: number }[] = [];
   private finishArch: THREE.Group;
   private startArch: THREE.Group;
+  private clouds: { group: THREE.Group; offset: number; speed: number }[] = [];
+  private lightningBolt!: THREE.Line;
+  private lightningFlashT = 0;
+  private nextLightningAt = 2.5;
+  private stormLight: THREE.DirectionalLight;
+  private rain: THREE.Points;
+  private ropeLine: THREE.Line;
+  private ropeHook: THREE.Mesh;
+  private shieldBubble: THREE.Mesh;
+  private rivalShieldBubble: THREE.Mesh;
+  private freezeBlock: THREE.Mesh;
+  private rivalFreezeBlock: THREE.Mesh;
   private coinGeo = new THREE.CylinderGeometry(0.42, 0.42, 0.09, 20);
   private coinMat = new THREE.MeshStandardMaterial({ color: 0xffc531, roughness: 0.25, metalness: 0.75, emissive: 0x664d00 });
   private dummy = new THREE.Object3D();
@@ -356,29 +422,79 @@ export class TrackDashEngine {
     this.renderer.domElement.style.height = "100%";
     this.renderer.domElement.style.touchAction = "none";
 
-    this.scene.background = new THREE.Color(0x8fd3f4);
-    this.scene.fog = new THREE.Fog(0x8fd3f4, 55, 165);
-    this.camera = new THREE.PerspectiveCamera(62, 1, 0.1, 320);
+    // Black storm clouds + purple lightning sky.
+    this.scene.background = new THREE.Color(0x07040f);
+    this.scene.fog = new THREE.Fog(0x140a2a, 42, 150);
+    this.camera = new THREE.PerspectiveCamera(62, 1, 0.1, 340);
 
-    const sun = new THREE.DirectionalLight(0xfff2d9, 2.6);
-    sun.position.set(14, 26, 10);
-    sun.castShadow = true;
-    sun.shadow.mapSize.set(1024, 1024);
-    sun.shadow.camera.left = -16;
-    sun.shadow.camera.right = 16;
-    sun.shadow.camera.top = 20;
-    sun.shadow.camera.bottom = -30;
-    sun.shadow.camera.far = 80;
-    this.scene.add(sun);
-    this.scene.add(new THREE.HemisphereLight(0xbfe9ff, 0x4a5a48, 0.95));
-    const rim = new THREE.DirectionalLight(0xffffff, 0.5);
+    const moon = new THREE.DirectionalLight(0xc9a7ff, 2.1);
+    moon.position.set(14, 26, 10);
+    moon.castShadow = true;
+    moon.shadow.mapSize.set(1024, 1024);
+    moon.shadow.camera.left = -16;
+    moon.shadow.camera.right = 16;
+    moon.shadow.camera.top = 20;
+    moon.shadow.camera.bottom = -30;
+    moon.shadow.camera.far = 80;
+    this.scene.add(moon);
+    this.stormLight = new THREE.DirectionalLight(0xb26bff, 0);
+    this.stormLight.position.set(-18, 34, -60);
+    this.scene.add(this.stormLight);
+    this.scene.add(new THREE.HemisphereLight(0x8a6bff, 0x12081f, 0.85));
+    const rim = new THREE.DirectionalLight(0xff4fa3, 0.55);
     rim.position.set(-8, 10, -20);
     this.scene.add(rim);
+    const trackGlow = new THREE.PointLight(0x7b2ff7, 55, 46, 1.7);
+    trackGlow.position.set(0, 7, -14);
+    this.scene.add(trackGlow);
 
     this.buildTrack();
     this.sleepers = this.buildSleepers();
     this.buildCity();
+    this.buildStorm();
     this.scene.add(this.worldGroup);
+
+    // Power-effect visuals (rope, shield bubbles, freeze blocks, rain).
+    const ropeGeo = new THREE.BufferGeometry().setFromPoints(
+      Array.from({ length: 17 }, () => new THREE.Vector3()),
+    );
+    this.ropeLine = new THREE.Line(
+      ropeGeo,
+      new THREE.LineBasicMaterial({ color: 0xff4fa3, transparent: true, opacity: 0.95 }),
+    );
+    this.ropeLine.visible = false;
+    this.ropeLine.frustumCulled = false;
+    this.scene.add(this.ropeLine);
+    this.ropeHook = new THREE.Mesh(
+      new THREE.TorusGeometry(0.24, 0.07, 8, 18),
+      new THREE.MeshStandardMaterial({ color: 0xff4fa3, emissive: 0x8a1042, roughness: 0.35 }),
+    );
+    this.ropeHook.visible = false;
+    this.scene.add(this.ropeHook);
+    const bubbleMat = () =>
+      new THREE.MeshStandardMaterial({
+        color: 0x3fe0d4, transparent: true, opacity: 0.22, roughness: 0.15,
+        emissive: 0x0a5a56, side: THREE.DoubleSide, depthWrite: false,
+      });
+    this.shieldBubble = new THREE.Mesh(new THREE.SphereGeometry(1.15, 20, 14), bubbleMat());
+    this.shieldBubble.visible = false;
+    this.scene.add(this.shieldBubble);
+    this.rivalShieldBubble = new THREE.Mesh(new THREE.SphereGeometry(1.15, 20, 14), bubbleMat());
+    this.rivalShieldBubble.visible = false;
+    this.scene.add(this.rivalShieldBubble);
+    const iceMat = () =>
+      new THREE.MeshStandardMaterial({
+        color: 0x9fe3ff, transparent: true, opacity: 0.42, roughness: 0.1,
+        emissive: 0x1d5a7a, depthWrite: false,
+      });
+    this.freezeBlock = new THREE.Mesh(new THREE.BoxGeometry(1.25, 2.35, 1.25), iceMat());
+    this.freezeBlock.visible = false;
+    this.scene.add(this.freezeBlock);
+    this.rivalFreezeBlock = new THREE.Mesh(new THREE.BoxGeometry(1.25, 2.35, 1.25), iceMat());
+    this.rivalFreezeBlock.visible = false;
+    this.scene.add(this.rivalFreezeBlock);
+    this.rain = this.buildRain();
+    this.scene.add(this.rain);
 
     this.player = buildRunner(skin);
     this.scene.add(this.player.group);
@@ -431,7 +547,7 @@ export class TrackDashEngine {
   private buildTrack() {
     const ground = new THREE.Mesh(
       new THREE.PlaneGeometry(240, 420),
-      new THREE.MeshStandardMaterial({ color: 0x5b6b7a, roughness: 1 }),
+      new THREE.MeshStandardMaterial({ color: 0x171126, roughness: 1 }),
     );
     ground.rotation.x = -Math.PI / 2;
     ground.position.set(0, -0.06, -150);
@@ -440,13 +556,13 @@ export class TrackDashEngine {
 
     const ballast = new THREE.Mesh(
       new THREE.BoxGeometry(10.6, 0.14, 420),
-      new THREE.MeshStandardMaterial({ color: 0x39434f, roughness: 1 }),
+      new THREE.MeshStandardMaterial({ color: 0x241a3d, roughness: 1 }),
     );
     ballast.position.set(0, 0, -150);
     ballast.receiveShadow = true;
     this.scene.add(ballast);
 
-    const railMat = new THREE.MeshStandardMaterial({ color: 0xd7dee6, roughness: 0.22, metalness: 0.95 });
+    const railMat = new THREE.MeshStandardMaterial({ color: 0xd9c8ff, roughness: 0.22, metalness: 0.95 });
     for (const lx of LANE_X) {
       for (const off of [-0.72, 0.72]) {
         const rail = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.14, 420), railMat);
@@ -455,7 +571,7 @@ export class TrackDashEngine {
       }
       const bed = new THREE.Mesh(
         new THREE.BoxGeometry(2.05, 0.05, 420),
-        new THREE.MeshStandardMaterial({ color: 0x2c333d, roughness: 1 }),
+        new THREE.MeshStandardMaterial({ color: 0x1b1233, roughness: 1 }),
       );
       bed.position.set(lx, 0.08, -150);
       bed.receiveShadow = true;
@@ -465,20 +581,20 @@ export class TrackDashEngine {
     for (const side of [-1, 1]) {
       const platform = new THREE.Mesh(
         new THREE.BoxGeometry(3.4, 0.55, 420),
-        new THREE.MeshStandardMaterial({ color: 0x9aa7b4, roughness: 0.9 }),
+        new THREE.MeshStandardMaterial({ color: 0x352a52, roughness: 0.9 }),
       );
       platform.position.set(side * 7.1, 0.27, -150);
       platform.receiveShadow = true;
       this.scene.add(platform);
       const line = new THREE.Mesh(
         new THREE.BoxGeometry(0.32, 0.03, 420),
-        new THREE.MeshStandardMaterial({ color: 0xffc531, roughness: 0.7 }),
+        new THREE.MeshStandardMaterial({ color: 0xff4fa3, roughness: 0.4, emissive: 0x6b0f3d }),
       );
       line.position.set(side * 5.75, 0.56, -150);
       this.scene.add(line);
       const wall = new THREE.Mesh(
         new THREE.BoxGeometry(0.5, 2.2, 420),
-        new THREE.MeshStandardMaterial({ color: 0x2a7f8c, roughness: 0.85 }),
+        new THREE.MeshStandardMaterial({ color: 0x2a1650, roughness: 0.85 }),
       );
       wall.position.set(side * 9.1, 1.1, -150);
       this.scene.add(wall);
@@ -487,7 +603,7 @@ export class TrackDashEngine {
 
   private buildSleepers(): THREE.InstancedMesh {
     const geo = new THREE.BoxGeometry(1.95, 0.09, 0.42);
-    const material = new THREE.MeshStandardMaterial({ color: 0x5a4230, roughness: 1 });
+    const material = new THREE.MeshStandardMaterial({ color: 0x2e2145, roughness: 1 });
     const rows = 64;
     const mesh = new THREE.InstancedMesh(geo, material, rows * 3);
     mesh.receiveShadow = true;
@@ -497,7 +613,7 @@ export class TrackDashEngine {
 
   private buildCity() {
     const rng = mulberry32(4242);
-    const palette = [0xf2c49b, 0xa8d8ea, 0xf6e3b4, 0xd9b8e6, 0xa9dfbf, 0xf5b7b1, 0xaed6f1, 0xf9e79f];
+    const palette = [0x1c1433, 0x241640, 0x160f2b, 0x2b1a4d, 0x1a1230, 0x30194f];
     for (let i = 0; i < 34; i++) {
       const side = i % 2 === 0 ? -1 : 1;
       const w = 6 + rng() * 6;
@@ -510,7 +626,7 @@ export class TrackDashEngine {
       const g = canvas.getContext("2d")!;
       g.fillStyle = `#${color.toString(16).padStart(6, "0")}`;
       g.fillRect(0, 0, 64, 128);
-      g.fillStyle = "rgba(20,33,61,0.75)";
+      g.fillStyle = rng() > 0.45 ? "rgba(255,213,79,0.95)" : "rgba(196,141,255,0.95)";
       for (let y = 8; y < 120; y += 14)
         for (let x = 7; x < 56; x += 13) if (rng() > 0.3) g.fillRect(x, y, 8, 9);
       const tex = new THREE.CanvasTexture(canvas);
@@ -531,13 +647,13 @@ export class TrackDashEngine {
       const group = new THREE.Group();
       const pole = new THREE.Mesh(
         new THREE.CylinderGeometry(0.07, 0.09, 4.6, 8),
-        new THREE.MeshStandardMaterial({ color: 0x2c3e50, roughness: 0.5, metalness: 0.6 }),
+        new THREE.MeshStandardMaterial({ color: 0x3a2a5e, roughness: 0.5, metalness: 0.6 }),
       );
       pole.position.y = 2.3;
       group.add(pole);
       const lampBall = new THREE.Mesh(
         new THREE.SphereGeometry(0.24, 14, 12),
-        new THREE.MeshStandardMaterial({ color: 0xfff3b0, emissive: 0xffd34d, emissiveIntensity: 0.7 }),
+        new THREE.MeshStandardMaterial({ color: 0xe6ccff, emissive: 0x9b4dff, emissiveIntensity: 1.5 }),
       );
       lampBall.position.y = 4.7;
       group.add(lampBall);
@@ -548,9 +664,77 @@ export class TrackDashEngine {
     }
   }
 
+  private buildStorm() {
+    const rng = mulberry32(99173);
+    const cloudMats = [0x0d0a18, 0x17102a, 0x1e1438, 0x090612].map(
+      (c) => new THREE.MeshStandardMaterial({ color: c, roughness: 1, flatShading: true, emissive: 0x1a0b33, emissiveIntensity: 0.35 }),
+    );
+    for (let i = 0; i < 30; i++) {
+      const group = new THREE.Group();
+      const puffs = 4 + Math.floor(rng() * 4);
+      for (let p = 0; p < puffs; p++) {
+        const r = 3.2 + rng() * 5.2;
+        const puff = new THREE.Mesh(new THREE.SphereGeometry(r, 10, 8), cloudMats[Math.floor(rng() * cloudMats.length)]!);
+        puff.position.set((p - puffs / 2) * 3.4 + (rng() - 0.5) * 2, (rng() - 0.5) * 2.2, (rng() - 0.5) * 4);
+        puff.scale.y = 0.42;
+        group.add(puff);
+      }
+      // violet under-glow rim so the black clouds read against the sky
+      const glow = new THREE.Mesh(
+        new THREE.SphereGeometry(4.6, 12, 8),
+        new THREE.MeshBasicMaterial({ color: 0x5a21c9, transparent: true, opacity: 0.16, depthWrite: false }),
+      );
+      glow.scale.set(2.4, 0.32, 1);
+      glow.position.y = -1.7;
+      group.add(glow);
+      group.position.set((rng() - 0.5) * 95, 19 + rng() * 15, -40 - rng() * 130);
+      this.scene.add(group);
+      this.clouds.push({ group, offset: rng() * 190, speed: 0.55 + rng() * 0.8 });
+    }
+    const boltGeo = new THREE.BufferGeometry().setFromPoints(
+      Array.from({ length: 14 }, () => new THREE.Vector3()),
+    );
+    this.lightningBolt = new THREE.Line(
+      boltGeo,
+      new THREE.LineBasicMaterial({ color: 0xe6ccff, transparent: true, opacity: 0 }),
+    );
+    this.lightningBolt.frustumCulled = false;
+    this.scene.add(this.lightningBolt);
+  }
+
+  private strikeLightning() {
+    const pos = this.lightningBolt.geometry.getAttribute("position") as THREE.BufferAttribute;
+    let x = (Math.random() - 0.5) * 80;
+    const z = -95 - Math.random() * 45;
+    for (let i = 0; i < pos.count; i++) {
+      const y = 34 - (i / (pos.count - 1)) * 27;
+      x += (Math.random() - 0.5) * 4.4;
+      pos.setXYZ(i, x, y, z);
+    }
+    pos.needsUpdate = true;
+    this.lightningFlashT = 0.42;
+    sfx.thunder();
+  }
+
+  private buildRain(): THREE.Points {
+    const count = 650;
+    const positions = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      positions[i * 3] = (Math.random() - 0.5) * 34;
+      positions[i * 3 + 1] = Math.random() * 17;
+      positions[i * 3 + 2] = 8 - Math.random() * 62;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    return new THREE.Points(
+      geo,
+      new THREE.PointsMaterial({ color: 0xcbb6ff, size: 0.075, transparent: true, opacity: 0.55, depthWrite: false }),
+    );
+  }
+
   private buildArch(finish: boolean): THREE.Group {
     const group = new THREE.Group();
-    const postMat = new THREE.MeshStandardMaterial({ color: finish ? 0x14213d : 0x0a8a90, roughness: 0.5 });
+    const postMat = new THREE.MeshStandardMaterial({ color: finish ? 0x1b1035 : 0x5a21c9, roughness: 0.5 });
     for (const side of [-1, 1]) {
       const post = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.26, 5.6, 12), postMat);
       post.position.set(side * 5.1, 2.8, 0);
@@ -558,7 +742,7 @@ export class TrackDashEngine {
       group.add(post);
       const ball = new THREE.Mesh(
         new THREE.SphereGeometry(0.42, 16, 12),
-        new THREE.MeshStandardMaterial({ color: finish ? 0xffc531 : 0xff5a3c, roughness: 0.35 }),
+        new THREE.MeshStandardMaterial({ color: finish ? 0xffc531 : 0xff4fa3, roughness: 0.35 }),
       );
       ball.position.set(side * 5.1, 5.85, 0);
       group.add(ball);
@@ -566,7 +750,7 @@ export class TrackDashEngine {
     const banner = new THREE.Mesh(
       new THREE.BoxGeometry(10.6, 1.15, 0.24),
       new THREE.MeshStandardMaterial({
-        map: finish ? checkerTexture() : stripesTexture("#0fb5ba", "#ffffff"),
+        map: finish ? checkerTexture() : stripesTexture("#7b2ff7", "#ffffff"),
         roughness: 0.6,
       }),
     );
@@ -600,8 +784,24 @@ export class TrackDashEngine {
     this.rivalLane = lane;
   }
 
+  private resetPowers() {
+    this.heldPower = null;
+    this.powerCooldownT = 0;
+    this.boostT = 0;
+    this.shieldT = 0;
+    this.magnetT = 0;
+    this.jumpBootsT = 0;
+    this.freezeT = 0;
+    this.ropeSlowT = 0;
+    this.ropePullT = 0;
+    this.rivalEffectT = 0;
+    this.rivalEffectType = null;
+    this.ropeVisualT = 0;
+  }
+
   toMenu() {
     this.state = "menu";
+    this.resetPowers();
     this.clearTrack();
     this.setRivalVisible(false);
     this.finishArch.visible = false;
@@ -615,9 +815,10 @@ export class TrackDashEngine {
 
   prepare(mode: RunMode, seed: number, raceLength: number, startLane: number) {
     this.mode = mode;
-    this.seed = seed;
     this.raceLength = raceLength;
     this.rng = mulberry32(seed);
+    this.powerRng = mulberry32((seed ^ 0x9e3779b9) >>> 0);
+    this.resetPowers();
     this.clearTrack();
     this.distance = 0;
     this.coins = 0;
@@ -631,6 +832,7 @@ export class TrackDashEngine {
     this.crashT = 0;
     this.speed = 0;
     this.nextRowAt = mode === "race" ? 55 : 65;
+    this.nextPowerAt = mode === "race" ? 105 : 85;
     this.rivalDist = 0;
     this.generateAhead();
     this.state = "ready";
@@ -662,7 +864,7 @@ export class TrackDashEngine {
       sfx.swipe();
     } else if (dir === "jump") {
       if (this.playerY <= 0.01) {
-        this.vy = 11.5;
+        this.vy = this.jumpBootsT > 0 ? 16.2 : 11.5;
         this.slideT = 0;
         sfx.jump();
       }
@@ -670,6 +872,71 @@ export class TrackDashEngine {
       if (this.playerY > 0.05) this.vy = Math.min(this.vy, -16);
       this.slideT = 0.68;
       sfx.slide();
+    }
+  }
+
+  /* -------- powers -------- */
+  getPowerHud(): { held: PowerId | null; cooldown: number; active: string[] } {
+    const active: string[] = [];
+    if (this.boostT > 0) active.push(`Boost ${this.boostT.toFixed(0)}s`);
+    if (this.shieldT > 0) active.push("Shield on");
+    if (this.magnetT > 0) active.push(`Magnet ${this.magnetT.toFixed(0)}s`);
+    if (this.jumpBootsT > 0) active.push(`Jump Boots ${this.jumpBootsT.toFixed(0)}s`);
+    if (this.ropePullT > 0) active.push("Rope pulling!");
+    if (this.ropeSlowT > 0) active.push("Roped! Slowed");
+    if (this.freezeT > 0) active.push("Frozen!");
+    return { held: this.heldPower, cooldown: Math.max(0, this.powerCooldownT), active };
+  }
+
+  /** Why the held power can't fire right now, or null if it can. */
+  powerBlockReason(): string | null {
+    if (this.state !== "running") return "Powers work while you're running.";
+    if (!this.heldPower) return "No power yet — run through a glowing power orb first!";
+    if (this.powerCooldownT > 0) return `Power recharging… ${this.powerCooldownT.toFixed(0)}s`;
+    if (this.heldPower === "rope" && this.mode === "race" && this.distance >= this.rivalDist - 2) {
+      return "Rope Pull only works when you're BEHIND your rival!";
+    }
+    if ((this.heldPower === "rope" || this.heldPower === "freeze") && this.mode !== "race") {
+      return "That power needs a rival — race mode only.";
+    }
+    return null;
+  }
+
+  /** Apply a power I fired (single player, or confirmed by the race server). */
+  applySelfPower(power: PowerId) {
+    if (this.heldPower === power) this.heldPower = null;
+    this.powerCooldownT = 4;
+    const dur = POWER_DEFS[power].duration;
+    if (power === "boost") this.boostT = dur;
+    else if (power === "shield") this.shieldT = dur;
+    else if (power === "magnet") this.magnetT = dur;
+    else if (power === "jump") this.jumpBootsT = dur;
+    else if (power === "rope") {
+      this.ropePullT = dur;
+      this.ropeVisualT = dur;
+      sfx.rope();
+    } else if (power === "freeze") {
+      this.rivalEffectT = dur;
+      this.rivalEffectType = "freeze";
+      sfx.freeze();
+    }
+    if (power !== "rope" && power !== "freeze") sfx.powerUse();
+    this.burst(this.playerX, 1.6, -0.3, new THREE.Color(POWER_DEFS[power].color).getHex());
+  }
+
+  /** Apply a power my rival fired at / around me (from synced room state). */
+  applyRivalPower(power: PowerId) {
+    const dur = POWER_DEFS[power].duration;
+    if (power === "rope") {
+      this.ropeSlowT = dur;
+      this.ropeVisualT = dur;
+      sfx.rope();
+    } else if (power === "freeze") {
+      this.freezeT = dur;
+      sfx.freeze();
+    } else {
+      this.rivalEffectT = dur;
+      this.rivalEffectType = power;
     }
   }
 
@@ -685,8 +952,10 @@ export class TrackDashEngine {
   private clearTrack() {
     for (const o of this.obstacles) if (o.mesh) this.worldGroup.remove(o.mesh);
     for (const c of this.coinItems) if (c.mesh) this.worldGroup.remove(c.mesh);
+    for (const p of this.powerItems) if (p.mesh) this.worldGroup.remove(p.mesh);
     this.obstacles = [];
     this.coinItems = [];
+    this.powerItems = [];
   }
 
   private generateAhead() {
@@ -695,6 +964,18 @@ export class TrackDashEngine {
       this.generateRow(this.nextRowAt);
       const difficulty = Math.min(1, this.nextRowAt / 1400);
       this.nextRowAt += 21 - difficulty * 5 + this.rng() * 7;
+    }
+    // Power orbs on their own seeded stream: identical for both racers.
+    const powerLimit = this.mode === "race" ? this.raceLength - 60 : this.distance + 260;
+    while (this.nextPowerAt < Math.min(powerLimit, this.distance + 260)) {
+      const pool: PowerId[] =
+        this.mode === "race"
+          ? ["rope", "boost", "shield", "magnet", "freeze", "jump", "rope", "boost"]
+          : ["boost", "shield", "magnet", "jump", "boost", "shield"];
+      const type = pool[Math.floor(this.powerRng() * pool.length)]!;
+      const lane = Math.floor(this.powerRng() * 3) - 1;
+      this.powerItems.push({ dist: this.nextPowerAt, lane, type, taken: false, mesh: null });
+      this.nextPowerAt += 115 + this.powerRng() * 75;
     }
   }
 
@@ -706,7 +987,7 @@ export class TrackDashEngine {
     const difficulty = Math.min(1, at / 1400);
     let freeLane = shuffled[0]!;
 
-    if (roll < 0.3) {
+    if (roll < 0.22) {
       // train(s): fully block 1 lane (2 lanes later on), always leave a gap
       const count = difficulty > 0.35 && rng() < 0.45 ? 2 : 1;
       for (let i = 0; i < count; i++) {
@@ -719,29 +1000,50 @@ export class TrackDashEngine {
           colorIdx: Math.floor(rng() * TRAIN_COLORS.length),
           mesh: null,
           resolved: false,
+          parts: {},
         });
       }
       freeLane = shuffled[count] ?? 0;
       this.nextRowAt = Math.max(this.nextRowAt, at + 16);
-    } else if (roll < 0.58) {
+    } else if (roll < 0.42) {
       // barriers to jump (1-3 lanes)
       const count = rng() < 0.4 ? 3 : rng() < 0.6 ? 2 : 1;
       for (let i = 0; i < count; i++) {
-        this.obstacles.push({ dist: at, lane: shuffled[i]!, type: "barrier", length: 0.6, colorIdx: 0, mesh: null, resolved: false });
+        this.obstacles.push({ dist: at, lane: shuffled[i]!, type: "barrier", length: 0.6, colorIdx: 0, mesh: null, resolved: false, parts: {} });
       }
       freeLane = shuffled[count] ?? shuffled[0]!;
       if (rng() < 0.55) this.coinArc(at, shuffled[0]!);
-    } else if (roll < 0.82) {
+    } else if (roll < 0.58) {
       // overhead signs to slide under (1-3 lanes)
       const count = rng() < 0.4 ? 3 : rng() < 0.6 ? 2 : 1;
       for (let i = 0; i < count; i++) {
-        this.obstacles.push({ dist: at, lane: shuffled[i]!, type: "sign", length: 0.6, colorIdx: 0, mesh: null, resolved: false });
+        this.obstacles.push({ dist: at, lane: shuffled[i]!, type: "sign", length: 0.6, colorIdx: 0, mesh: null, resolved: false, parts: {} });
       }
       freeLane = shuffled[count] ?? shuffled[0]!;
+    } else if (roll < 0.72 && at > 130) {
+      // swinging hammer pendulum over one lane (+ barrier on another later)
+      this.obstacles.push({ dist: at, lane: shuffled[0]!, type: "hammer", length: 0.8, colorIdx: Math.floor(rng() * TRAIN_COLORS.length), mesh: null, resolved: false, parts: {} });
+      if (difficulty > 0.25 && rng() < 0.55) {
+        this.obstacles.push({ dist: at, lane: shuffled[1]!, type: "barrier", length: 0.6, colorIdx: 0, mesh: null, resolved: false, parts: {} });
+        freeLane = shuffled[2]!;
+      } else {
+        freeLane = shuffled[1]!;
+      }
+    } else if (roll < 0.84 && at > 180) {
+      // laser gate that rises and drops — slide under when it drops
+      const count = rng() < 0.45 ? 2 : 1;
+      for (let i = 0; i < count; i++) {
+        this.obstacles.push({ dist: at, lane: shuffled[i]!, type: "gate", length: 0.6, colorIdx: 0, mesh: null, resolved: false, parts: {} });
+      }
+      freeLane = shuffled[count] ?? shuffled[0]!;
+    } else if (roll < 0.93 && at > 230) {
+      // runaway cart crossing all three lanes — time your lane
+      this.obstacles.push({ dist: at, lane: 0, type: "cart", length: 1.6, colorIdx: Math.floor(rng() * TRAIN_COLORS.length), mesh: null, resolved: false, parts: {} });
+      freeLane = shuffled[0]!;
     } else {
       // mixed: barrier + sign, one lane free
-      this.obstacles.push({ dist: at, lane: shuffled[0]!, type: "barrier", length: 0.6, colorIdx: 0, mesh: null, resolved: false });
-      this.obstacles.push({ dist: at, lane: shuffled[1]!, type: "sign", length: 0.6, colorIdx: 0, mesh: null, resolved: false });
+      this.obstacles.push({ dist: at, lane: shuffled[0]!, type: "barrier", length: 0.6, colorIdx: 0, mesh: null, resolved: false, parts: {} });
+      this.obstacles.push({ dist: at, lane: shuffled[1]!, type: "sign", length: 0.6, colorIdx: 0, mesh: null, resolved: false, parts: {} });
       freeLane = shuffled[2]!;
     }
 
@@ -781,6 +1083,8 @@ export class TrackDashEngine {
       );
       lamp.position.y = 1.18;
       group.add(lamp);
+      o.parts.board = board;
+      o.parts.lamp = lamp;
     } else if (o.type === "sign") {
       const postMat = new THREE.MeshStandardMaterial({ color: 0x2c3e50, roughness: 0.5, metalness: 0.5 });
       for (const s of [-1.05, 1.05]) {
@@ -802,7 +1106,9 @@ export class TrackDashEngine {
       arrow.rotation.x = Math.PI;
       arrow.position.y = 1.28;
       group.add(arrow);
-    } else {
+      o.parts.board = board;
+      o.parts.arrow = arrow;
+    } else if (o.type === "train") {
       const color = TRAIN_COLORS[o.colorIdx] ?? "#ff5a3c";
       const bodyMat = new THREE.MeshStandardMaterial({ color: new THREE.Color(color), roughness: 0.35, metalness: 0.25 });
       const body = new THREE.Mesh(new THREE.BoxGeometry(2.05, 2.9, o.length), bodyMat);
@@ -827,15 +1133,175 @@ export class TrackDashEngine {
       );
       skirt.position.y = 0.35;
       group.add(skirt);
-      // side windows stripe
-      const winMat = new THREE.MeshStandardMaterial({ color: 0x14213d, roughness: 0.2, metalness: 0.4 });
+      // side windows stripe (lit violet in the storm)
+      const winMat = new THREE.MeshStandardMaterial({ color: 0x2a1650, roughness: 0.2, metalness: 0.4, emissive: 0x7b2ff7, emissiveIntensity: 0.55 });
       for (const s of [-1, 1]) {
         const win = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.7, o.length - 2.4), winMat);
         win.position.set(s * 1.04, 2.45, 0);
         group.add(win);
       }
+      // spinning warning beacon + glowing headlights
+      const beacon = new THREE.Mesh(
+        new THREE.ConeGeometry(0.24, 0.5, 10),
+        new THREE.MeshStandardMaterial({ color: 0xff4fa3, emissive: 0xb3125e, emissiveIntensity: 1.6 }),
+      );
+      beacon.position.set(0, 3.95, o.length / 2 - 0.8);
+      group.add(beacon);
+      o.parts.beacon = beacon;
+      o.parts.body = body;
+    } else if (o.type === "hammer") {
+      // Swinging pendulum hammer over the lane: slide under it, jump it,
+      // or switch lanes while it swings away.
+      const postMat = new THREE.MeshStandardMaterial({ color: 0x3a2a5e, roughness: 0.45, metalness: 0.6 });
+      for (const sx of [-1.25, 1.25]) {
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.11, 4.3, 8), postMat);
+        post.position.set(sx, 2.15, 0);
+        post.castShadow = true;
+        group.add(post);
+      }
+      const beam = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.24, 0.3), postMat);
+      beam.position.y = 4.3;
+      group.add(beam);
+      const pivot = new THREE.Group();
+      pivot.position.y = 4.25;
+      const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 2.9, 8), postMat);
+      arm.position.y = -1.45;
+      pivot.add(arm);
+      const headColor = TRAIN_COLORS[o.colorIdx] ?? "#ff5a3c";
+      const head = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.62, 0.62, 1.15, 14),
+        new THREE.MeshStandardMaterial({ color: new THREE.Color(headColor), roughness: 0.4, emissive: new THREE.Color(headColor), emissiveIntensity: 0.25 }),
+      );
+      head.rotation.z = Math.PI / 2;
+      head.position.y = -3.05;
+      head.castShadow = true;
+      pivot.add(head);
+      const band = new THREE.Mesh(
+        new THREE.TorusGeometry(0.63, 0.09, 8, 20),
+        new THREE.MeshStandardMaterial({ color: 0xffc531, emissive: 0x7a5200, roughness: 0.4 }),
+      );
+      band.rotation.y = Math.PI / 2;
+      band.position.y = -3.05;
+      pivot.add(band);
+      group.add(pivot);
+      o.parts.pivot = pivot;
+    } else if (o.type === "gate") {
+      // Laser gate: the panel rises and drops. Slide under when it drops,
+      // run through when it rises.
+      const postMat = new THREE.MeshStandardMaterial({ color: 0x3a2a5e, roughness: 0.45, metalness: 0.6 });
+      for (const sx of [-1.12, 1.12]) {
+        const post = new THREE.Mesh(new THREE.BoxGeometry(0.22, 3.6, 0.3), postMat);
+        post.position.set(sx, 1.8, 0);
+        post.castShadow = true;
+        group.add(post);
+        const tip = new THREE.Mesh(
+          new THREE.SphereGeometry(0.16, 10, 8),
+          new THREE.MeshStandardMaterial({ color: 0xb26bff, emissive: 0x7b2ff7, emissiveIntensity: 1.8 }),
+        );
+        tip.position.set(sx, 3.72, 0);
+        group.add(tip);
+      }
+      const panel = new THREE.Group();
+      const slab = new THREE.Mesh(
+        new THREE.BoxGeometry(2.1, 1.35, 0.14),
+        new THREE.MeshStandardMaterial({ color: 0x7b2ff7, transparent: true, opacity: 0.55, emissive: 0x7b2ff7, emissiveIntensity: 0.9, roughness: 0.2 }),
+      );
+      slab.castShadow = true;
+      panel.add(slab);
+      for (let i = -2; i <= 2; i++) {
+        const bar = new THREE.Mesh(
+          new THREE.BoxGeometry(0.09, 1.35, 0.18),
+          new THREE.MeshStandardMaterial({ color: 0xe6ccff, emissive: 0xb26bff, emissiveIntensity: 1.6 }),
+        );
+        bar.position.x = i * 0.42;
+        panel.add(bar);
+      }
+      panel.position.y = 2.6;
+      group.add(panel);
+      o.parts.panel = panel;
+    } else {
+      // Runaway cart crossing all three lanes, wheels spinning, beacon flashing.
+      const color = TRAIN_COLORS[o.colorIdx] ?? "#ffc531";
+      const body = new THREE.Mesh(
+        new THREE.BoxGeometry(2.0, 1.7, 1.7),
+        new THREE.MeshStandardMaterial({ color: new THREE.Color(color), roughness: 0.4, metalness: 0.3, emissive: new THREE.Color(color), emissiveIntensity: 0.18 }),
+      );
+      body.position.y = 1.35;
+      body.castShadow = true;
+      group.add(body);
+      const face = new THREE.Mesh(
+        new THREE.PlaneGeometry(1.9, 1.6),
+        new THREE.MeshStandardMaterial({ map: stripesTexture("#ffc531", "#1b1035"), roughness: 0.55 }),
+      );
+      face.position.set(0, 1.35, 0.87);
+      group.add(face);
+      const wheelMat = new THREE.MeshStandardMaterial({ color: 0x140a2a, roughness: 0.5, metalness: 0.6 });
+      const wheels: THREE.Mesh[] = [];
+      for (const wx of [-0.75, 0.75]) {
+        for (const wz of [-0.6, 0.6]) {
+          const wheel = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 0.22, 14), wheelMat);
+          wheel.rotation.x = Math.PI / 2;
+          wheel.position.set(wx, 0.42, wz);
+          group.add(wheel);
+          wheels.push(wheel);
+        }
+      }
+      const beacon = new THREE.Mesh(
+        new THREE.SphereGeometry(0.22, 12, 10),
+        new THREE.MeshStandardMaterial({ color: 0xff4fa3, emissive: 0xb3125e, emissiveIntensity: 2 }),
+      );
+      beacon.position.y = 2.5;
+      group.add(beacon);
+      o.parts.beacon = beacon;
+      o.parts.body = body;
+      wheels.forEach((w, i) => { o.parts[`wheel${i}`] = w; });
     }
     group.position.x = LANE_X[o.lane + 1]!;
+    return group;
+  }
+
+  /* Animated-obstacle motion, shared by rendering and collision so what
+     you see is exactly what can hit you. Phase comes from distance, so
+     both racers face the same pattern. */
+  private hammerSwing(o: Obstacle): number {
+    return Math.sin(this.elapsed * 2.15 + o.dist * 0.37) * 0.92;
+  }
+  private gatePanelY(o: Obstacle): number {
+    return 2.62 + Math.sin(this.elapsed * 1.9 + o.dist * 0.41) * 0.58;
+  }
+  private cartX(o: Obstacle): number {
+    return Math.sin(this.elapsed * 0.95 + o.dist * 0.29) * 2.3;
+  }
+
+  private makePowerMesh(item: PowerItem): THREE.Group {
+    const def = POWER_DEFS[item.type];
+    const group = new THREE.Group();
+    const coreMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(def.color), emissive: new THREE.Color(def.color),
+      emissiveIntensity: 0.85, roughness: 0.25, metalness: 0.2,
+    });
+    let core: THREE.Mesh;
+    if (item.type === "rope") core = new THREE.Mesh(new THREE.TorusKnotGeometry(0.3, 0.11, 48, 10), coreMat);
+    else if (item.type === "boost") core = new THREE.Mesh(new THREE.ConeGeometry(0.42, 0.95, 6), coreMat);
+    else if (item.type === "shield") core = new THREE.Mesh(new THREE.SphereGeometry(0.46, 16, 12), coreMat);
+    else if (item.type === "magnet") core = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.16, 10, 22, Math.PI * 1.35), coreMat);
+    else if (item.type === "freeze") core = new THREE.Mesh(new THREE.OctahedronGeometry(0.55), coreMat);
+    else core = new THREE.Mesh(new THREE.ConeGeometry(0.5, 0.8, 4), coreMat);
+    if (item.type === "boost") core.rotation.x = -Math.PI / 2.4;
+    core.castShadow = true;
+    group.add(core);
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(0.72, 0.055, 8, 28),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: new THREE.Color(def.color), emissiveIntensity: 1.2, roughness: 0.3 }),
+    );
+    ring.rotation.x = Math.PI / 2.6;
+    group.add(ring);
+    const halo = new THREE.Mesh(
+      new THREE.SphereGeometry(0.85, 16, 12),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(def.color), transparent: true, opacity: 0.16, depthWrite: false }),
+    );
+    group.add(halo);
+    group.position.set(LANE_X[item.lane + 1]!, 1.35, 0);
     return group;
   }
 
@@ -863,6 +1329,7 @@ export class TrackDashEngine {
 
   /* -------- per-frame -------- */
   private update(dt: number) {
+    if (this.state !== "paused") this.elapsed += dt;
     const running = this.state === "running";
     const scrollDist = this.state === "menu" ? this.menuScroll : this.distance;
 
@@ -881,13 +1348,28 @@ export class TrackDashEngine {
           ? 14.5 + Math.min(9.5, (this.distance / this.raceLength) * 11)
           : 13.5 + Math.min(12, this.distance / 160);
       const stumbleFactor = this.stumbleT > 0 ? 0.38 + (1 - this.stumbleT / 1.6) * 0.62 : 1;
-      const target = this.state === "finished" ? 4 : base * stumbleFactor;
-      this.speed += (target - this.speed) * Math.min(1, dt * (this.stumbleT > 0 ? 6 : 1.6));
+      let powerFactor = 1;
+      if (this.boostT > 0) powerFactor *= 1.45;
+      if (this.ropePullT > 0) powerFactor *= 1.32;
+      if (this.ropeSlowT > 0) powerFactor *= 0.45;
+      if (this.freezeT > 0) powerFactor *= 0.3;
+      const target = this.state === "finished" ? 4 : base * stumbleFactor * powerFactor;
+      const snappy = this.stumbleT > 0 || this.freezeT > 0 || this.ropeSlowT > 0 || this.boostT > 0 || this.ropePullT > 0;
+      this.speed += (target - this.speed) * Math.min(1, dt * (snappy ? 5 : 1.6));
       this.distance += this.speed * dt;
       this.runPhase += dt * (7 + this.speed * 0.55);
       if (this.stumbleT > 0) this.stumbleT -= dt;
       if (this.invulnT > 0) this.invulnT -= dt;
       if (this.slideT > 0) this.slideT -= dt;
+      for (const key of ["boostT", "shieldT", "magnetT", "jumpBootsT", "freezeT", "ropeSlowT", "ropePullT", "rivalEffectT", "ropeVisualT", "powerCooldownT"] as const) {
+        if (this[key] > 0) this[key] = Math.max(0, this[key] - dt);
+      }
+      // speed trail while boosted / rope-pulling
+      this.trailT -= dt;
+      if ((this.boostT > 0 || this.ropePullT > 0) && this.trailT <= 0) {
+        this.trailT = 0.09;
+        this.burst(this.playerX, 0.7 + this.playerY, 0.7, this.ropePullT > 0 ? 0xff4fa3 : 0xffc531);
+      }
 
       // lane + jump physics
       const targetX = LANE_X[this.lane + 1]!;
@@ -925,6 +1407,8 @@ export class TrackDashEngine {
 
     this.syncWorld(scrollDist, dt);
     this.syncRival(dt);
+    this.syncStorm(scrollDist, dt);
+    this.syncPowerVisuals(dt);
 
     // camera
     const shake = this.shakeT > 0 ? (Math.random() - 0.5) * 0.22 * this.shakeT : 0;
@@ -954,6 +1438,89 @@ export class TrackDashEngine {
         p.points.geometry.dispose();
         this.particles.splice(i, 1);
       }
+    }
+  }
+
+  private syncStorm(scrollDist: number, dt: number) {
+    // black clouds drifting overhead
+    const cloudTotal = 200;
+    for (const c of this.clouds) {
+      const rel = (((c.offset - scrollDist * 0.32 - this.elapsed * c.speed * 2.2) % cloudTotal) + cloudTotal) % cloudTotal;
+      c.group.position.z = 18 - rel;
+    }
+    // purple lightning: random strikes with a double-flash
+    if (this.state !== "paused" && this.elapsed >= this.nextLightningAt) {
+      this.strikeLightning();
+      this.nextLightningAt = this.elapsed + 3.5 + Math.random() * 6;
+    }
+    if (this.lightningFlashT > 0) {
+      this.lightningFlashT -= dt;
+      const t = Math.max(0, this.lightningFlashT / 0.42);
+      const flicker = t > 0.55 ? 1 : t > 0.38 ? 0.25 : t > 0.18 ? 0.85 : t * 2;
+      this.stormLight.intensity = 5.5 * flicker;
+      (this.lightningBolt.material as THREE.LineBasicMaterial).opacity = Math.min(1, flicker + 0.15);
+      (this.scene.background as THREE.Color).setRGB(0.03 + 0.16 * flicker, 0.015 + 0.05 * flicker, 0.06 + 0.3 * flicker);
+      if (this.lightningFlashT <= 0) {
+        this.stormLight.intensity = 0;
+        (this.lightningBolt.material as THREE.LineBasicMaterial).opacity = 0;
+        (this.scene.background as THREE.Color).set(0x07040f);
+      }
+    }
+    // rain falling around the track
+    const pos = this.rain.geometry.getAttribute("position") as THREE.BufferAttribute;
+    const fall = dt * (15 + this.speed * 0.35);
+    for (let i = 0; i < pos.count; i++) {
+      let y = pos.getY(i) - fall;
+      let z = pos.getZ(i) + dt * this.speed * 0.55;
+      if (y < 0) y = 16 + Math.random() * 2;
+      if (z > 9) z = -54;
+      pos.setY(i, y);
+      pos.setZ(i, z);
+    }
+    pos.needsUpdate = true;
+  }
+
+  private syncPowerVisuals(dt: number) {
+    void dt;
+    const py = 1.15 + this.playerY;
+    this.shieldBubble.visible = this.shieldT > 0 && this.state !== "menu";
+    if (this.shieldBubble.visible) {
+      this.shieldBubble.position.set(this.playerX, py, 0);
+      const pulse = 1 + Math.sin(this.elapsed * 6) * 0.06;
+      this.shieldBubble.scale.setScalar(pulse);
+    }
+    this.freezeBlock.visible = this.freezeT > 0 && this.state !== "menu";
+    if (this.freezeBlock.visible) this.freezeBlock.position.set(this.playerX, 1.25 + this.playerY, 0);
+
+    const rivalZ = this.rival.group.position.z;
+    const rivalShown = this.rival.group.visible;
+    this.rivalShieldBubble.visible = rivalShown && this.rivalEffectType === "shield" && this.rivalEffectT > 0;
+    if (this.rivalShieldBubble.visible) this.rivalShieldBubble.position.set(this.rivalX, 1.15, rivalZ);
+    this.rivalFreezeBlock.visible = rivalShown && this.rivalEffectType === "freeze" && this.rivalEffectT > 0;
+    if (this.rivalFreezeBlock.visible) this.rivalFreezeBlock.position.set(this.rivalX, 1.25, rivalZ);
+
+    // The rope: a sagging pink line from my hands to the rival, hook on them.
+    const showRope = this.ropeVisualT > 0 && rivalShown && this.state !== "menu";
+    this.ropeLine.visible = showRope;
+    this.ropeHook.visible = showRope;
+    if (showRope) {
+      const from = new THREE.Vector3(this.playerX, 1.45 + this.playerY, 0);
+      const to = new THREE.Vector3(this.rivalX, 1.45, rivalZ);
+      const pos = this.ropeLine.geometry.getAttribute("position") as THREE.BufferAttribute;
+      for (let i = 0; i < pos.count; i++) {
+        const t = i / (pos.count - 1);
+        const sag = Math.sin(t * Math.PI) * -0.55 + Math.sin(this.elapsed * 22 + t * 9) * 0.05;
+        pos.setXYZ(
+          i,
+          from.x + (to.x - from.x) * t,
+          from.y + (to.y - from.y) * t + sag,
+          from.z + (to.z - from.z) * t,
+        );
+      }
+      pos.needsUpdate = true;
+      this.ropeHook.position.copy(to);
+      this.ropeHook.rotation.z += dt * 6;
+      if (Math.random() < 0.35) this.burst(to.x, to.y, to.z, 0xff4fa3);
     }
   }
 
@@ -1005,6 +1572,7 @@ export class TrackDashEngine {
       }
       if (o.mesh) {
         o.mesh.position.z = o.type === "train" ? -(ahead + o.length / 2) : -ahead;
+        this.animateObstacle(o, dt);
         if (ahead < -o.length - 16) {
           this.worldGroup.remove(o.mesh);
           o.mesh = null;
@@ -1023,7 +1591,14 @@ export class TrackDashEngine {
         this.worldGroup.add(c.mesh);
       }
       if (c.mesh) {
-        c.mesh.position.set(LANE_X[c.lane + 1]!, c.y + Math.sin(performance.now() / 280 + c.dist) * 0.07, -ahead);
+        let cx = LANE_X[c.lane + 1]!;
+        let cy = c.y + Math.sin(this.elapsed * 3.6 + c.dist) * 0.07;
+        if (this.magnetT > 0 && ahead > -1 && ahead < 9) {
+          const pull = 1 - ahead / 9;
+          cx += (this.playerX - cx) * pull * 0.85;
+          cy += (1.15 + this.playerY - cy) * pull * 0.85;
+        }
+        c.mesh.position.set(cx, cy, -ahead);
         c.mesh.rotation.z += dt * 4.5;
         if (ahead < -9 || c.taken) {
           this.worldGroup.remove(c.mesh);
@@ -1032,6 +1607,70 @@ export class TrackDashEngine {
       }
     }
     this.coinItems = this.coinItems.filter((c) => c.dist > this.distance - 12 && !c.taken);
+
+    // power orbs: spin, bob, glow
+    for (const item of this.powerItems) {
+      const ahead = item.dist - this.distance;
+      if (!item.mesh && !item.taken && ahead < VIEW_AHEAD && ahead > -8) {
+        item.mesh = this.makePowerMesh(item);
+        this.worldGroup.add(item.mesh);
+      }
+      if (item.mesh) {
+        item.mesh.position.set(
+          LANE_X[item.lane + 1]!,
+          1.35 + Math.sin(this.elapsed * 3.2 + item.dist) * 0.18,
+          -ahead,
+        );
+        item.mesh.rotation.y += dt * 3.4;
+        const pulse = 1 + Math.sin(this.elapsed * 5 + item.dist) * 0.1;
+        item.mesh.scale.setScalar(pulse);
+        if (ahead < -9 || item.taken) {
+          this.worldGroup.remove(item.mesh);
+          item.mesh = null;
+        }
+      }
+    }
+    this.powerItems = this.powerItems.filter((item) => item.dist > this.distance - 12 && !item.taken);
+  }
+
+  private animateObstacle(o: Obstacle, dt: number) {
+    if (!o.mesh) return;
+    const t = this.elapsed;
+    const phase = o.dist * 0.37;
+    if (o.type === "barrier") {
+      // bobbing board + blinking warning lamp
+      if (o.parts.board) {
+        o.parts.board.position.y = 0.62 + Math.abs(Math.sin(t * 3.4 + phase)) * 0.16;
+        o.parts.board.rotation.z = Math.sin(t * 3.4 + phase) * 0.05;
+      }
+      if (o.parts.lamp) o.parts.lamp.scale.setScalar(Math.sin(t * 9 + phase) > 0 ? 1.45 : 0.75);
+    } else if (o.type === "sign") {
+      // spinning sign board + bouncing arrow
+      if (o.parts.board) o.parts.board.rotation.y = Math.sin(t * 2.6 + phase) * 0.55;
+      if (o.parts.arrow) {
+        o.parts.arrow.position.y = 1.28 + Math.abs(Math.sin(t * 4.2 + phase)) * 0.22;
+        o.parts.arrow.rotation.y += dt * 5;
+      }
+    } else if (o.type === "train") {
+      if (o.parts.beacon) {
+        o.parts.beacon.rotation.y += dt * 9;
+        o.parts.beacon.scale.setScalar(Math.sin(t * 10 + phase) > 0 ? 1.3 : 0.8);
+      }
+      if (o.parts.body) o.parts.body.position.y = 1.85 + Math.sin(t * 26 + phase) * 0.015;
+    } else if (o.type === "hammer") {
+      if (o.parts.pivot) o.parts.pivot.rotation.z = this.hammerSwing(o);
+    } else if (o.type === "gate") {
+      if (o.parts.panel) o.parts.panel.position.y = this.gatePanelY(o);
+    } else if (o.type === "cart") {
+      o.mesh.position.x = this.cartX(o);
+      const dir = Math.cos(t * 0.95 + o.dist * 0.29) >= 0 ? 1 : -1;
+      if (o.parts.body) o.parts.body.rotation.z = dir * 0.05;
+      if (o.parts.beacon) o.parts.beacon.scale.setScalar(Math.sin(t * 11 + phase) > 0 ? 1.5 : 0.7);
+      for (let i = 0; i < 4; i++) {
+        const wheel = o.parts[`wheel${i}`];
+        if (wheel) wheel.rotation.y += dt * 7 * dir;
+      }
+    }
   }
 
   private syncRival(dt: number) {
@@ -1054,11 +1693,23 @@ export class TrackDashEngine {
   }
 
   private checkCollisions() {
-    // coins
+    // power orbs (one held at a time; extra orbs wait for you)
+    for (const item of this.powerItems) {
+      if (item.taken || this.heldPower) continue;
+      if (Math.abs(item.dist - this.distance) < 1.15 && Math.abs(LANE_X[item.lane + 1]! - this.playerX) < 1.1) {
+        item.taken = true;
+        this.heldPower = item.type;
+        this.burst(this.playerX, 1.7, -0.4, new THREE.Color(POWER_DEFS[item.type].color).getHex());
+        sfx.powerPickup();
+        this.events.onPowerPickup(item.type);
+      }
+    }
+    // coins (magnet pulls them in from any lane)
     for (const c of this.coinItems) {
       if (c.taken) continue;
-      if (Math.abs(c.dist - this.distance) < 1.05 && Math.abs(LANE_X[c.lane + 1]! - this.playerX) < 1.05) {
-        if (Math.abs(this.playerY + 1.0 - c.y) < 1.25) {
+      const magnetGrab = this.magnetT > 0 && Math.abs(c.dist - this.distance) < 2.4;
+      if (magnetGrab || (Math.abs(c.dist - this.distance) < 1.05 && Math.abs(LANE_X[c.lane + 1]! - this.playerX) < 1.05)) {
+        if (magnetGrab || Math.abs(this.playerY + 1.0 - c.y) < 1.25) {
           c.taken = true;
           this.coins += 1;
           this.burst(this.playerX, c.y + 0.4, -0.4, 0xffc531);
@@ -1070,13 +1721,28 @@ export class TrackDashEngine {
     if (this.invulnT > 0) return;
     for (const o of this.obstacles) {
       if (o.resolved) continue;
-      const laneClose = Math.abs(LANE_X[o.lane + 1]! - this.playerX) < 1.12;
-      if (!laneClose) continue;
       let hit = false;
-      if (o.type === "barrier") {
+      const near = Math.abs(o.dist - this.distance) < 0.8;
+      if (o.type === "cart") {
+        // crossing cart: hit only where it actually is right now
+        if (Math.abs(o.dist - this.distance) < 1.0 && Math.abs(this.cartX(o) - this.playerX) < 1.18 && this.playerY < 2.1) hit = true;
+      } else if (o.type === "hammer") {
+        // hammer head sweeps across its lane; slide under or jump it
+        const swing = this.hammerSwing(o);
+        const headX = LANE_X[o.lane + 1]! + Math.sin(swing) * 3.05;
+        const headY = 4.25 - Math.cos(swing) * 3.05;
+        if (near && Math.abs(headX - this.playerX) < 0.98 && headY < 2.1 && this.playerY < 1.55 && this.slideT <= 0) hit = true;
+      } else if (Math.abs(LANE_X[o.lane + 1]! - this.playerX) >= 1.12) {
+        continue;
+      } else if (o.type === "barrier") {
         if (Math.abs(o.dist - this.distance) < 0.75 && this.playerY < 0.85) hit = true;
       } else if (o.type === "sign") {
         if (Math.abs(o.dist - this.distance) < 0.75 && this.slideT <= 0) hit = true;
+      } else if (o.type === "gate") {
+        // panel bottom edge: slide under when dropped, run through when raised
+        const panelBottom = this.gatePanelY(o) - 0.68;
+        if (near && this.slideT <= 0 && panelBottom < 1.78) hit = true;
+        if (near && this.playerY > 0.4 && this.playerY + 1.9 > panelBottom && this.playerY < panelBottom + 1.35) hit = true;
       } else {
         if (this.distance > o.dist - 0.55 && this.distance < o.dist + o.length) hit = true;
       }
@@ -1089,6 +1755,15 @@ export class TrackDashEngine {
   }
 
   private handleHit() {
+    if (this.shieldT > 0) {
+      // Shield eats the hit.
+      this.shieldT = 0;
+      this.invulnT = 1.6;
+      this.burst(this.playerX, 1.4, -0.5, 0x3fe0d4);
+      sfx.shieldBreak();
+      this.events.onShieldBreak();
+      return;
+    }
     this.shakeT = 1;
     this.burst(this.playerX, 1.1, -0.6, 0xff5a3c);
     if (this.mode === "race") {

@@ -23,6 +23,8 @@ export const rooms = sqliteTable("rooms", {
   raceLength: integer("race_length").notNull().default(900),
   winnerPlayerId: integer("winner_player_id"),
   startAt: integer("start_at"),
+  powerEffect: text("power_effect"),
+  powerSeq: integer("power_seq").notNull().default(0),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
 });

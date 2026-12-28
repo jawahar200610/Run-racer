@@ -4,6 +4,7 @@
   // Deploy with:  npm run deploy
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "track-dash-multiplayer",
+  "workers_dev": true,
   "main": "worker/index.mjs",
   "compatibility_date": "2025-06-01",
   "assets": {

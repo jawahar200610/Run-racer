@@ -18,6 +18,8 @@
 const RACE_LENGTH = 900;
 const CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const SKINS = new Set(["teal", "sunset", "neon", "mint", "royal", "gold"]);
+const POWERS = new Set(["rope", "boost", "shield", "magnet", "freeze", "jump"]);
+const POWER_DURATIONS = { rope: 2800, boost: 3200, shield: 9000, magnet: 6000, freeze: 2200, jump: 8000 };
 const ROOM_TTL_MS = 6 * 60 * 60 * 1000;
 
 function json(body, status = 200) {
@@ -65,6 +67,7 @@ function publicRoom(state) {
     raceLength: room.raceLength,
     startAt: room.startAt,
     winnerPlayerId: room.winnerPlayerId,
+    powerEffect: room.powerEffect ?? null,
     serverNow: Date.now(),
     players: players.map((p) => ({
       id: p.id,
@@ -154,6 +157,8 @@ export class RoomDurableObject {
           raceLength: RACE_LENGTH,
           winnerPlayerId: null,
           startAt: null,
+          powerEffect: null,
+          powerSeq: 0,
           createdAt: now,
           updatedAt: now,
         },
@@ -221,6 +226,7 @@ export class RoomDurableObject {
         room.status = "countdown";
         room.startAt = now + 3600;
         room.winnerPlayerId = null;
+        room.powerEffect = null;
         await this.save(state);
         return { room: publicRoom(state) };
       }
@@ -252,6 +258,30 @@ export class RoomDurableObject {
         return { room: publicRoom(state) };
       }
 
+      case "usePower": {
+        const player = await this.verified(state, args.playerId, args.token);
+        if (room.status !== "racing" && room.status !== "countdown") {
+          throw new Error("Powers only work during the race.");
+        }
+        if (!POWERS.has(args.power)) throw new Error("Unknown power.");
+        const rival = players.find((p) => p.id !== player.id);
+        if ((args.power === "rope" || args.power === "freeze") && !rival) {
+          throw new Error("That power needs a rival in the room.");
+        }
+        if (args.power === "rope" && rival && player.distance >= rival.distance - 2) {
+          throw new Error("Rope Pull only works when you're behind your rival!");
+        }
+        room.powerSeq = (room.powerSeq ?? 0) + 1;
+        room.powerEffect = {
+          seq: room.powerSeq,
+          type: args.power,
+          fromPlayerId: player.id,
+          expiresAt: now + (POWER_DURATIONS[args.power] ?? 3000),
+        };
+        await this.save(state);
+        return { room: publicRoom(state) };
+      }
+
       case "rematch": {
         const player = await this.verified(state, args.playerId, args.token);
         if (!player.isHost) throw new Error("Only the host can set up a rematch.");
@@ -268,6 +298,7 @@ export class RoomDurableObject {
         room.seed = Math.floor(Math.random() * 2_000_000_000);
         room.startAt = null;
         room.winnerPlayerId = null;
+        room.powerEffect = null;
         await this.save(state);
         return { room: publicRoom(state) };
       }
