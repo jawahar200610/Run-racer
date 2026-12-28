@@ -101,7 +101,7 @@ npm run dev:cloudflare  # builds, then wrangler dev: game + /api/game + Durable 
 ## File map
 
 - `src/App.tsx` — every screen (menu, shop, create/join room, lobby, HUD,
-  results, source-code viewer) and all game flow logic.
+  results) and all game flow logic.
 - `src/game.ts` — the Three.js engine: track, trains, runner + rival
   animation, seeded obstacle/coin spawning, collisions, camera, sound.
   Both racers get the same random `seed`, so the track is identical.
@@ -109,9 +109,6 @@ npm run dev:cloudflare  # builds, then wrangler dev: game + /api/game + Durable 
 - `src/api.ts` — the API layer: profile in localStorage, room calls to
   `/api/game`. Same interface as the original Muse version; `App.tsx`
   differs only by dropping one Muse-only input-limits macro.
-- `src/zip.ts` — tiny ZIP writer behind the in-game source download.
-- `src/sourceBundle.ts` — stub in this package (in the Muse version it
-  embeds the downloadable source snapshot).
 - `worker/index.mjs` — the Cloudflare Worker: serves the game, handles
   `POST /api/game` (create/join/start/report/rematch/leave) and
   `GET /api/health`, and defines `RoomDurableObject`.

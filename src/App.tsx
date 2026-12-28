@@ -6,11 +6,9 @@ import {
   ArrowRight,
   ArrowUp,
   Check,
-  Code,
   Coins,
   Copy,
   Crown,
-  Download,
   Flag,
   Home,
   Loader2,
@@ -33,9 +31,6 @@ import {
 import { api, type Profile, type Room } from "./api";
 import { TrackDashEngine, sfx, unlockAudio, POWER_DEFS, type MoveDir, type PowerId } from "./game";
 import { SKINS, skinById } from "./skins";
-import { SOURCE_FILES } from "./sourceBundle";
-import { downloadBlob, makeZip } from "./zip";
-
 
 const POWER_ICONS: Record<PowerId, typeof Zap> = {
   rope: Lasso,
@@ -45,7 +40,7 @@ const POWER_ICONS: Record<PowerId, typeof Zap> = {
   freeze: Snowflake,
   jump: ChevronsUp,
 };
-type Screen = "menu" | "shop" | "multi" | "lobby" | "game" | "source";
+type Screen = "menu" | "shop" | "multi" | "lobby" | "game";
 
 interface Session {
   code: string;
@@ -99,9 +94,6 @@ export function App() {
   const [stumbleFlash, setStumbleFlash] = useState(false);
   const [singleResult, setSingleResult] = useState<{ dist: number; coins: number; newBest: boolean } | null>(null);
   const [raceMode, setRaceMode] = useState(false);
-  const [sourcePath, setSourcePath] = useState<string | null>(null);
-  const [sourceCopied, setSourceCopied] = useState(false);
-  const [sourceMsg, setSourceMsg] = useState("");
 
   const raceStartedForRef = useRef<number | null>(null);
   const resultSoundForRef = useRef<string | null>(null);
@@ -159,7 +151,7 @@ export function App() {
         }, 950);
       },
       onPowerPickup: (power) => {
-        showPowerMsg(`Picked up ${POWER_DEFS[power].label}! Tap POWER or press E — ${POWER_DEFS[power].description}`);
+        showPowerMsg(`${POWER_DEFS[power].label} ready`, 1400);
       },
       onShieldBreak: () => showPowerMsg("Shield saved you!"),
       onStumble: () => {
@@ -214,10 +206,10 @@ export function App() {
     }
   }, []);
 
-  const showPowerMsg = useCallback((msg: string) => {
+  const showPowerMsg = useCallback((msg: string, ms = 2200) => {
     setPowerMsg(msg);
     if (powerMsgTimerRef.current) window.clearTimeout(powerMsgTimerRef.current);
-    powerMsgTimerRef.current = window.setTimeout(() => setPowerMsg(""), 2600);
+    powerMsgTimerRef.current = window.setTimeout(() => setPowerMsg(""), ms);
   }, []);
 
   const goMenu = useCallback(() => {
@@ -538,33 +530,6 @@ export function App() {
     }
   };
 
-  /* ---------- source code ---------- */
-  const selectedSource = SOURCE_FILES.find((f) => f.path === sourcePath) ?? null;
-  const totalSourceKb = Math.round(SOURCE_FILES.reduce((sum, f) => sum + f.content.length, 0) / 1024);
-
-  const downloadAllSource = () => {
-    downloadBlob(
-      makeZip(SOURCE_FILES.map((f) => ({ path: f.path, content: f.content }))),
-      "track-dash-multiplayer-cloudflare.zip",
-    );
-    setSourceMsg("Downloading track-dash-multiplayer-cloudflare.zip — unzip it and follow README.md to deploy on Cloudflare.");
-  };
-
-  const downloadOneSource = (path: string, content: string) => {
-    downloadBlob(new Blob([content], { type: "text/plain;charset=utf-8" }), path.split("/").pop() ?? path);
-    setSourceMsg(`Downloading ${path}.`);
-  };
-
-  const copySource = async (content: string) => {
-    try {
-      await navigator.clipboard.writeText(content);
-      setSourceCopied(true);
-      window.setTimeout(() => setSourceCopied(false), 1600);
-    } catch {
-      setSourceMsg("Copy didn't work here — use the Download button instead.");
-    }
-  };
-
   const togglePause = () => {
     const e = engineRef.current;
     if (!e) return;
@@ -659,15 +624,15 @@ export function App() {
             )}
 
             {powerMsg && (
-              <div className="absolute inset-x-0 top-[30%] px-6 text-center pointer-events-none">
-                <span className="inline-block bg-[#7b2ff7] text-white font-black text-base sm:text-lg px-4 py-2 rounded-2xl shadow-[0_5px_0_rgba(0,0,0,0.45)] border-2 border-[#c99aff]">
+              <div className="absolute inset-x-0 bottom-36 px-6 text-center pointer-events-none">
+                <span className="inline-block bg-[#1b1035]/85 text-white font-extrabold text-[13px] px-3 py-1.5 rounded-full border border-[#7b2ff7]/70">
                   {powerMsg}
                 </span>
               </div>
             )}
 
             {hud.active.length > 0 && (
-              <div className="absolute inset-x-0 top-[22%] flex flex-wrap justify-center gap-1.5 px-4 pointer-events-none">
+              <div className="absolute left-3 top-[30%] flex flex-col items-start gap-1.5 pointer-events-none">
                 {hud.active.map((label) => (
                   <span key={label} className="bg-[#1b1035]/85 border border-[#7b2ff7] text-[#e6ccff] text-[12px] font-black px-2.5 py-1 rounded-full">
                     {label}
@@ -713,7 +678,7 @@ export function App() {
                       <ArrowRight className="w-7 h-7" />
                     </ControlButton>
                   </div>
-                  <div className="flex flex-col items-center gap-1.5 pointer-events-auto">
+                  <div className="flex flex-col items-end gap-2.5 pointer-events-auto">
                     {(() => {
                       const held = hud.held;
                       const Icon = held ? POWER_ICONS[held] : Zap;
@@ -727,30 +692,22 @@ export function App() {
                             ev.stopPropagation();
                             activatePower();
                           }}
-                          className={`w-[74px] h-[74px] rounded-full grid place-items-center text-white border-4 shadow-[0_6px_0_rgba(0,0,0,0.45)] active:translate-y-1 active:shadow-none backdrop-blur ${
+                          className={`w-14 h-14 rounded-full grid place-items-center text-white border-[3px] shadow-[0_5px_0_rgba(0,0,0,0.45)] active:translate-y-1 active:shadow-none backdrop-blur ${
                             ready
                               ? "animate-pulse"
-                              : "bg-[#1b1035]/70 border-white/20 opacity-80"
+                              : "bg-[#1b1035]/60 border-white/20 opacity-75"
                           }`}
                           style={ready && held ? { background: POWER_DEFS[held].color, borderColor: "#ffffff" } : undefined}
                         >
                           <span className="flex flex-col items-center leading-none">
-                            <Icon className="w-7 h-7" aria-hidden />
-                            <span className="text-[10px] font-black tracking-wide mt-0.5">
-                              {held ? POWER_DEFS[held].short : "POWER"}
+                            <Icon className="w-6 h-6" aria-hidden />
+                            <span className="text-[9px] font-black tracking-wide mt-0.5">
+                              {held ? (hud.cooldown > 0 ? `${Math.ceil(hud.cooldown)}s` : POWER_DEFS[held].short) : "POWER"}
                             </span>
                           </span>
                         </button>
                       );
                     })()}
-                    <span className="text-[11px] font-bold text-white/85 bg-[#0b0618]/55 rounded-full px-2.5 py-0.5">
-                      {hud.held
-                        ? hud.cooldown > 0
-                          ? `Recharging ${Math.ceil(hud.cooldown)}s`
-                          : "Tap or press E"
-                        : "Grab a power orb!"}
-                    </span>
-                  </div>
                   <div className="flex gap-2.5 pointer-events-auto">
                     <ControlButton label="Slide under" onPress={() => move("slide")}>
                       <ArrowDown className="w-7 h-7" />
@@ -758,6 +715,7 @@ export function App() {
                     <ControlButton label="Jump" onPress={() => move("jump")} accent>
                       <ArrowUp className="w-7 h-7" />
                     </ControlButton>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -915,32 +873,17 @@ export function App() {
                 >
                   <Users className="w-6 h-6" /> Multiplayer Race
                 </button>
-                <div className="flex gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      unlockAudio();
-                      setErrorMsg("");
-                      setScreen("shop");
-                    }}
-                    className="btn-ghost flex-1"
-                  >
-                    <Shirt className="w-5 h-5" /> Skins shop
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      unlockAudio();
-                      sfx.click();
-                      setErrorMsg("");
-                      setSourceMsg("");
-                      setScreen("source");
-                    }}
-                    className="btn-ghost flex-1"
-                  >
-                    <Code className="w-5 h-5" /> Source code
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    unlockAudio();
+                    setErrorMsg("");
+                    setScreen("shop");
+                  }}
+                  className="btn-ghost w-full"
+                >
+                  <Shirt className="w-5 h-5" /> Skins shop
+                </button>
 
                 <p className="text-center text-[13px] font-semibold text-white/65 mt-3">
                   Swipe / arrows: switch, jump, slide. Grab glowing power orbs, fire with the POWER button or E key!
@@ -1000,95 +943,6 @@ export function App() {
             {errorMsg && <p className="text-[#ff8a70] font-bold text-sm mt-3">{errorMsg}</p>}
             <button type="button" onClick={goMenu} className="btn-ghost w-full mt-4">
               <Home className="w-5 h-5" /> Back
-            </button>
-          </Overlay>
-        )}
-
-        {/* ------- source code ------- */}
-        {screen === "source" && (
-          <Overlay wide>
-            <div className="flex items-center gap-2.5 mb-1">
-              <Code className="w-8 h-8 text-violet-300" aria-hidden />
-              <h2 className="text-3xl font-black italic">Source Code</h2>
-            </div>
-            <p className="text-white/70 font-semibold text-sm mb-4">
-              {SOURCE_FILES.length > 5 ? (
-                <>
-                  A complete, Cloudflare-ready project — {SOURCE_FILES.length} files, {totalSourceKb} KB. Unzip it,
-                  run the deploy steps in README.md with your Cloudflare account, and the game is live on your own
-                  URL. Single player, profile and skins run in the browser; multiplayer room codes sync through
-                  the included Cloudflare Worker + Durable Objects.
-                </>
-              ) : (
-                <>This copy of the game was deployed from the downloadable source package. See README.md below.</>
-              )}
-            </p>
-            <button type="button" onClick={downloadAllSource} className="btn-primary w-full text-lg py-3.5 mb-3">
-              <Download className="w-6 h-6" /> Download Cloudflare project (.zip)
-            </button>
-            {sourceMsg && (
-              <p role="status" className="bg-[#3ddc97]/20 border border-[#3ddc97]/50 text-[#a7f3cd] font-bold text-sm rounded-xl px-3 py-2.5 mb-3 text-center">
-                {sourceMsg}
-              </p>
-            )}
-
-            {selectedSource ? (
-              <div>
-                <div className="flex items-center justify-between gap-2 mb-2">
-                  <span className="font-mono font-bold text-violet-300 text-sm break-all">{selectedSource.path}</span>
-                  <div className="flex gap-2 shrink-0">
-                    <button
-                      type="button"
-                      aria-label={`Copy ${selectedSource.path}`}
-                      onClick={() => void copySource(selectedSource.content)}
-                      className="bg-white/10 hover:bg-white/20 rounded-full w-10 h-10 grid place-items-center active:translate-y-0.5"
-                    >
-                      {sourceCopied ? <Check className="w-5 h-5 text-[#3ddc97]" /> : <Copy className="w-5 h-5" />}
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`Download ${selectedSource.path}`}
-                      onClick={() => downloadOneSource(selectedSource.path, selectedSource.content)}
-                      className="bg-white/10 hover:bg-white/20 rounded-full w-10 h-10 grid place-items-center active:translate-y-0.5"
-                    >
-                      <Download className="w-5 h-5" />
-                    </button>
-                  </div>
-                </div>
-                {sourceCopied && <p className="text-[#3ddc97] font-bold text-sm mb-2">Copied to clipboard.</p>}
-                <pre className="bg-[#0b0618] border border-white/10 rounded-2xl p-3.5 text-[12px] leading-relaxed font-mono text-white/90 overflow-auto max-h-[46vh] whitespace-pre select-text">
-                  {selectedSource.content}
-                </pre>
-                <button type="button" onClick={() => setSourcePath(null)} className="btn-ghost w-full mt-3">
-                  ← All files
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-2 max-h-[46vh] overflow-y-auto pr-0.5">
-                {SOURCE_FILES.map((f) => (
-                  <button
-                    key={f.path}
-                    type="button"
-                    aria-label={`View source file ${f.path}`}
-                    onClick={() => {
-                      setSourcePath(f.path);
-                      setSourceCopied(false);
-                    }}
-                    className="w-full text-left bg-white/5 hover:bg-white/10 border border-white/10 rounded-2xl px-3.5 py-2.5 active:translate-y-0.5"
-                  >
-                    <span className="flex items-baseline justify-between gap-2">
-                      <span className="font-mono font-bold text-sm text-violet-200 break-all">{f.path}</span>
-                      <span className="text-[12px] font-bold text-white/50 shrink-0 tabular-nums">
-                        {f.content.split("\n").length} lines
-                      </span>
-                    </span>
-                    <span className="block text-[13px] font-semibold text-white/65 mt-0.5">{f.description}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-            <button type="button" onClick={goMenu} className="btn-ghost w-full mt-4">
-              <Home className="w-5 h-5" /> Back to menu
             </button>
           </Overlay>
         )}

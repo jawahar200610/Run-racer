@@ -226,7 +226,7 @@ function animateRunner(rig: RunnerRig, phase: number, opts: { airborne: boolean;
 }
 
 /* ---------------- obstacles ---------------- */
-type ObstacleType = "barrier" | "sign" | "train" | "hammer" | "gate" | "cart";
+export type ObstacleType = "barrier" | "sign" | "train" | "hammer" | "gate" | "cart";
 interface Obstacle {
   dist: number;
   lane: number;
@@ -250,6 +250,194 @@ interface CoinItem {
   y: number;
   taken: boolean;
   mesh: THREE.Mesh | null;
+}
+
+/* ---------------- accurate collision ----------------
+   Every obstacle is a set of axis-aligned boxes matching the visible
+   model parts (board, posts, wheels, hammer head, gate panel, ...),
+   evaluated at the animated position for that instant. The player is
+   one box matching the runner's core body (a touch forgiving at the
+   arms/cap so fair near-misses still pass). Collision is swept:
+   the frame is sampled in small steps along the player's actual path
+   and the obstacles' animation, so at boost speed the runner cannot
+   tunnel through a thin sign or barrier between frames. */
+export interface HitBox {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  /** along-track extent in distance metres (front of train = its dist) */
+  minD: number;
+  maxD: number;
+}
+
+function hitBox(cx: number, halfW: number, minY: number, maxY: number, minD: number, maxD: number): HitBox {
+  return { minX: cx - halfW, maxX: cx + halfW, minY, maxY, minD, maxD };
+}
+
+export interface PlayerPose {
+  x: number;
+  /** jump height above the track (0 = feet on the ground) */
+  y: number;
+  dist: number;
+  sliding: boolean;
+}
+
+export function playerHitBox(pose: PlayerPose): HitBox {
+  const feet = pose.y + 0.09;
+  if (pose.sliding) {
+    // low, stretched-out slide pose: head forward, top ~0.75 m
+    return hitBox(pose.x, 0.34, feet, pose.y + 0.75, pose.dist - 0.35, pose.dist + 0.95);
+  }
+  return hitBox(pose.x, 0.34, feet, pose.y + 2.12, pose.dist - 0.45, pose.dist + 0.4);
+}
+
+/* Animated-obstacle motion: one formula shared by rendering and
+   collision, so what you see is exactly what can hit you. */
+export function hammerSwingAt(dist: number, t: number): number {
+  return Math.sin(t * 2.15 + dist * 0.37) * 0.92;
+}
+export function gatePanelYAt(dist: number, t: number): number {
+  return 2.62 + Math.sin(t * 1.9 + dist * 0.41) * 0.58;
+}
+export function cartXAt(dist: number, t: number): number {
+  return Math.sin(t * 0.95 + dist * 0.29) * 2.3;
+}
+
+export interface ObstacleShape {
+  type: ObstacleType;
+  lane: number;
+  dist: number;
+  length: number;
+}
+
+/** Boxes for the visible parts of an obstacle at time `t`. */
+export function obstacleHitBoxes(o: ObstacleShape, t: number): HitBox[] {
+  const lx = LANE_X[o.lane + 1]!;
+  const d = o.dist;
+  const phase = d * 0.37;
+  switch (o.type) {
+    case "barrier": {
+      // bobbing striped board (2.0 x 0.85, tilts slightly), legs, lamp
+      const bob = Math.abs(Math.sin(t * 3.4 + phase)) * 0.16;
+      const tilt = Math.sin(t * 3.4 + phase) * 0.05;
+      const halfW = Math.cos(tilt) + 0.425 * Math.abs(Math.sin(tilt));
+      const halfH = Math.abs(Math.sin(tilt)) + 0.425 * Math.cos(tilt);
+      const lampR = 0.11 * (Math.sin(t * 9 + phase) > 0 ? 1.45 : 0.75);
+      return [
+        hitBox(lx, halfW, 0.62 + bob - halfH, 0.62 + bob + halfH, d - 0.11, d + 0.11),
+        hitBox(lx - 0.85, 0.06, 0, 0.65, d - 0.25, d + 0.25),
+        hitBox(lx + 0.85, 0.06, 0, 0.65, d - 0.25, d + 0.25),
+        hitBox(lx, lampR, 1.18 - lampR, 1.18 + lampR, d - lampR, d + lampR),
+      ];
+    }
+    case "sign": {
+      // spinning board (2.25 x 1.25 at y 1.425..2.675), posts, arrow
+      const rot = Math.sin(t * 2.6 + phase) * 0.55;
+      const halfW = 1.125 * Math.abs(Math.cos(rot)) + 0.08 * Math.abs(Math.sin(rot));
+      const halfDepth = 1.125 * Math.abs(Math.sin(rot)) + 0.08 * Math.abs(Math.cos(rot));
+      const arrowY = 1.28 + Math.abs(Math.sin(t * 4.2 + phase)) * 0.22;
+      return [
+        hitBox(lx, halfW, 1.425, 2.675, d - halfDepth, d + halfDepth),
+        hitBox(lx - 1.05, 0.06, 0, 2.9, d - 0.06, d + 0.06),
+        hitBox(lx + 1.05, 0.06, 0, 2.9, d - 0.06, d + 0.06),
+        hitBox(lx, 0.3, arrowY - 0.275, arrowY + 0.275, d - 0.3, d + 0.3),
+      ];
+    }
+    case "train": {
+      // body front face is at `dist`, body extends to dist + length
+      const bob = Math.sin(t * 26 + phase) * 0.015;
+      const beaconR = 0.24 * (Math.sin(t * 10 + phase) > 0 ? 1.3 : 0.8);
+      return [
+        hitBox(lx, 1.025, 0.4 + bob, 3.3 + bob, d, d + o.length),
+        hitBox(lx, 0.95, 0.1, 0.6, d + 0.5, d + o.length - 0.5),
+        hitBox(lx, 0.9, 3.275, 3.625, d + 0.3, d + o.length - 0.3),
+        hitBox(lx, beaconR, 3.7, 4.2, d + 0.8 - beaconR, d + 0.8 + beaconR),
+      ];
+    }
+    case "hammer": {
+      const swing = hammerSwingAt(d, t);
+      const headX = lx + Math.sin(swing) * 3.05;
+      const headY = 4.25 - Math.cos(swing) * 3.05;
+      // head is a cylinder (r 0.62, length 1.15) tilted by the swing,
+      // plus its glowing band (r 0.72 in the y/depth plane)
+      const headHalfW = 0.575 * Math.abs(Math.cos(swing)) + 0.62 * Math.abs(Math.sin(swing));
+      const headHalfH = 0.575 * Math.abs(Math.sin(swing)) + 0.62 * Math.abs(Math.cos(swing));
+      return [
+        hitBox(lx - 1.25, 0.1, 0, 4.3, d - 0.1, d + 0.1),
+        hitBox(lx + 1.25, 0.1, 0, 4.3, d - 0.1, d + 0.1),
+        hitBox(lx, 1.4, 4.18, 4.42, d - 0.15, d + 0.15),
+        // (thin swing arm is not a hazard — the head is)
+        hitBox(headX, headHalfW, headY - headHalfH, headY + headHalfH, d - 0.62, d + 0.62),
+        hitBox(headX, 0.09, headY - 0.72, headY + 0.72, d - 0.72, d + 0.72),
+      ];
+    }
+    case "gate": {
+      const panelY = gatePanelYAt(d, t);
+      return [
+        hitBox(lx - 1.12, 0.11, 0, 3.6, d - 0.15, d + 0.15),
+        hitBox(lx + 1.12, 0.11, 0, 3.6, d - 0.15, d + 0.15),
+        hitBox(lx - 1.12, 0.16, 3.56, 3.88, d - 0.16, d + 0.16),
+        hitBox(lx + 1.12, 0.16, 3.56, 3.88, d - 0.16, d + 0.16),
+        hitBox(lx, 1.05, panelY - 0.675, panelY + 0.675, d - 0.09, d + 0.09),
+      ];
+    }
+    case "cart": {
+      const cx = cartXAt(d, t);
+      const beaconR = 0.22 * (Math.sin(t * 11 + phase) > 0 ? 1.5 : 0.7);
+      const boxes = [
+        hitBox(cx, 1.0, 0.5, 2.2, d - 0.85, d + 0.85),
+        hitBox(cx, beaconR, 2.5 - beaconR, 2.5 + beaconR, d - beaconR, d + beaconR),
+      ];
+      for (const wx of [-0.75, 0.75]) {
+        for (const wz of [-0.6, 0.6]) {
+          boxes.push(hitBox(cx + wx, 0.42, 0, 0.84, d + wz - 0.11, d + wz + 0.11));
+        }
+      }
+      return boxes;
+    }
+  }
+}
+
+export function hitBoxesOverlap(a: HitBox, b: HitBox): boolean {
+  // strict overlap: merely touching an edge is a fair near-miss
+  return (
+    a.minX < b.maxX && a.maxX > b.minX &&
+    a.minY < b.maxY && a.maxY > b.minY &&
+    a.minD < b.maxD && a.maxD > b.minD
+  );
+}
+
+/** Swept check over one frame: sample the player's path (and the
+    obstacle's animation) finely enough that nothing tunnels through. */
+export function sweptObstacleHit(
+  o: ObstacleShape,
+  from: PlayerPose,
+  to: PlayerPose,
+  t0: number,
+  t1: number,
+): boolean {
+  const travel = Math.max(
+    Math.abs(to.dist - from.dist),
+    Math.abs(to.x - from.x),
+    Math.abs(to.y - from.y),
+  );
+  const steps = Math.min(80, Math.max(1, Math.ceil(Math.max(travel / 0.06, (t1 - t0) / 0.004))));
+  for (let i = 0; i <= steps; i++) {
+    const f = i / steps;
+    const pose: PlayerPose = {
+      x: from.x + (to.x - from.x) * f,
+      y: from.y + (to.y - from.y) * f,
+      dist: from.dist + (to.dist - from.dist) * f,
+      sliding: f < 0.5 ? from.sliding : to.sliding,
+    };
+    const player = playerHitBox(pose);
+    const t = t0 + (t1 - t0) * f;
+    for (const box of obstacleHitBoxes(o, t)) {
+      if (hitBoxesOverlap(player, box)) return true;
+    }
+  }
+  return false;
 }
 
 const TRAIN_COLORS = ["#ff5a3c", "#0fb5ba", "#ffc531", "#7b5cff", "#3ddc97"];
@@ -1260,17 +1448,15 @@ export class TrackDashEngine {
     return group;
   }
 
-  /* Animated-obstacle motion, shared by rendering and collision so what
-     you see is exactly what can hit you. Phase comes from distance, so
-     both racers face the same pattern. */
+  /* Animated-obstacle motion (formulas shared with collision above). */
   private hammerSwing(o: Obstacle): number {
-    return Math.sin(this.elapsed * 2.15 + o.dist * 0.37) * 0.92;
+    return hammerSwingAt(o.dist, this.elapsed);
   }
   private gatePanelY(o: Obstacle): number {
-    return 2.62 + Math.sin(this.elapsed * 1.9 + o.dist * 0.41) * 0.58;
+    return gatePanelYAt(o.dist, this.elapsed);
   }
   private cartX(o: Obstacle): number {
-    return Math.sin(this.elapsed * 0.95 + o.dist * 0.29) * 2.3;
+    return cartXAt(o.dist, this.elapsed);
   }
 
   private makePowerMesh(item: PowerItem): THREE.Group {
@@ -1343,6 +1529,14 @@ export class TrackDashEngine {
       animateRunner(this.player, this.runPhase, { airborne: false, sliding: false, idle: true });
       this.player.group.position.set(this.playerX, 0.1, 0);
     } else if (running || this.state === "finished") {
+      // pose at frame start, for the swept collision check
+      const prevPose: PlayerPose = {
+        x: this.playerX,
+        y: this.playerY,
+        dist: this.distance,
+        sliding: this.slideT > 0 && this.playerY <= 0.05,
+      };
+      const prevElapsed = this.elapsed - dt;
       const base =
         this.mode === "race"
           ? 14.5 + Math.min(9.5, (this.distance / this.raceLength) * 11)
@@ -1390,7 +1584,7 @@ export class TrackDashEngine {
 
       if (running) {
         this.generateAhead();
-        this.checkCollisions();
+        this.checkCollisions(prevPose, prevElapsed);
         if (this.mode === "race" && this.distance >= this.raceLength) {
           this.distance = this.raceLength;
           this.state = "finished";
@@ -1692,7 +1886,7 @@ export class TrackDashEngine {
     this.rivalMarker.rotation.y += dt * 3;
   }
 
-  private checkCollisions() {
+  private checkCollisions(prevPose: PlayerPose, prevElapsed: number) {
     // power orbs (one held at a time; extra orbs wait for you)
     for (const item of this.powerItems) {
       if (item.taken || this.heldPower) continue;
@@ -1719,34 +1913,18 @@ export class TrackDashEngine {
       }
     }
     if (this.invulnT > 0) return;
+    const pose: PlayerPose = {
+      x: this.playerX,
+      y: this.playerY,
+      dist: this.distance,
+      sliding: this.slideT > 0 && this.playerY <= 0.05,
+    };
     for (const o of this.obstacles) {
       if (o.resolved) continue;
-      let hit = false;
-      const near = Math.abs(o.dist - this.distance) < 0.8;
-      if (o.type === "cart") {
-        // crossing cart: hit only where it actually is right now
-        if (Math.abs(o.dist - this.distance) < 1.0 && Math.abs(this.cartX(o) - this.playerX) < 1.18 && this.playerY < 2.1) hit = true;
-      } else if (o.type === "hammer") {
-        // hammer head sweeps across its lane; slide under or jump it
-        const swing = this.hammerSwing(o);
-        const headX = LANE_X[o.lane + 1]! + Math.sin(swing) * 3.05;
-        const headY = 4.25 - Math.cos(swing) * 3.05;
-        if (near && Math.abs(headX - this.playerX) < 0.98 && headY < 2.1 && this.playerY < 1.55 && this.slideT <= 0) hit = true;
-      } else if (Math.abs(LANE_X[o.lane + 1]! - this.playerX) >= 1.12) {
-        continue;
-      } else if (o.type === "barrier") {
-        if (Math.abs(o.dist - this.distance) < 0.75 && this.playerY < 0.85) hit = true;
-      } else if (o.type === "sign") {
-        if (Math.abs(o.dist - this.distance) < 0.75 && this.slideT <= 0) hit = true;
-      } else if (o.type === "gate") {
-        // panel bottom edge: slide under when dropped, run through when raised
-        const panelBottom = this.gatePanelY(o) - 0.68;
-        if (near && this.slideT <= 0 && panelBottom < 1.78) hit = true;
-        if (near && this.playerY > 0.4 && this.playerY + 1.9 > panelBottom && this.playerY < panelBottom + 1.35) hit = true;
-      } else {
-        if (this.distance > o.dist - 0.55 && this.distance < o.dist + o.length) hit = true;
-      }
-      if (hit) {
+      // broad phase: only obstacles the swept path can actually reach
+      if (o.dist > pose.dist + 1.6) continue;
+      if (o.dist + o.length < prevPose.dist - 1.6) continue;
+      if (sweptObstacleHit(o, prevPose, pose, prevElapsed, this.elapsed)) {
         o.resolved = true;
         this.handleHit();
         return;
